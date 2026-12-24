@@ -78,10 +78,14 @@ async fn open_video_file(path: String) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
         let rundll = PathBuf::from(sys_root).join("System32").join("rundll32.exe");
+        // OpenAs_RunDLL treats the entire remainder of the command line as a raw unquoted file path.
+        // Passing .arg(&clean) wraps paths containing spaces in quotes, which causes OpenAs_RunDLL to silently fail.
+        if clean.contains('\r') || clean.contains('\n') {
+            return Err("Некорректный путь к файлу".into());
+        }
         std::process::Command::new(rundll)
             .creation_flags(0x0800_0000)
-            .arg("shell32.dll,OpenAs_RunDLL")
-            .arg(&clean)
+            .raw_arg(format!("shell32.dll,OpenAs_RunDLL {clean}"))
             .spawn()
             .map_err(|e| e.to_string())?;
     }

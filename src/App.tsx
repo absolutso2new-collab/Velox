@@ -938,7 +938,7 @@ export default function App() {
             <span className="status-item">VMAF {caps.has_vmaf ? "ready" : "off"}</span>
           )}
         </div>
-        <span>v1.2.1 / {t.statusRight}</span>
+        <span>v1.2.2 / {t.statusRight}</span>
       </footer>
     </div>
   );
