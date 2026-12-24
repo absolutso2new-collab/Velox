@@ -34,8 +34,11 @@ pub struct SystemCapabilities {
     pub ffprobe_path: String,
     pub ffmpeg_version: String,
     pub has_vmaf: bool,
+    pub cpu_threads: usize,
     pub encoders: Vec<EncoderInfo>,
     pub recommended_encoder: String,
+    pub recommended_tier: String, // "basic" | "strong" | "super"
+    pub recommended_audio: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,13 +145,29 @@ async fn test_encoder(ffmpeg: &Path, encoder_id: &str) -> bool {
     .stdout(Stdio::null())
     .stderr(Stdio::null());
 
-    match tokio::time::timeout(std::time::Duration::from_secs(4), cmd.status()).await {
+    match tokio::time::timeout(std::time::Duration::from_secs(2), cmd.status()).await {
         Ok(Ok(status)) => status.success(),
         _ => false,
     }
 }
 
+pub fn cleanup_stale_temp_dirs() {
+    let tmp = std::env::temp_dir();
+    if let Ok(entries) = std::fs::read_dir(&tmp) {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            if name.to_string_lossy().starts_with("velox_vmaf_") {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+}
+
 pub async fn detect_capabilities_impl() -> SystemCapabilities {
+    let cpu_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+
     let Some((ffmpeg, ffprobe)) = resolve_binaries() else {
         return SystemCapabilities {
             ffmpeg_found: false,
@@ -156,8 +175,11 @@ pub async fn detect_capabilities_impl() -> SystemCapabilities {
             ffprobe_path: String::new(),
             ffmpeg_version: String::new(),
             has_vmaf: false,
+            cpu_threads,
             encoders: vec![],
             recommended_encoder: "libsvtav1".into(),
+            recommended_tier: "super".into(),
+            recommended_audio: "copy".into(),
         };
     };
 
@@ -256,16 +278,38 @@ pub async fn detect_capabilities_impl() -> SystemCapabilities {
         }
     }
 
-    // Prefer HW AV1 > HW HEVC > SVT-AV1 > x265 > x264
+    // Hardware-aware best default encoder (max speed + universal playback compatibility):
+    // 1. Hardware HEVC (hvc1 — fast, compact, plays everywhere: Windows/Telegram/iOS/Android)
+    // 2. Hardware AV1 (RTX 40/50, RX 7000/9000, Intel Arc)
+    // 3. CPU x265 / SVT-AV1
+    // 4. Hardware H.264 / x264 fallback
     let recommended_encoder = encoders
         .iter()
-        .find(|e| e.hw && e.codec == "av1")
-        .or_else(|| encoders.iter().find(|e| e.hw && e.codec == "hevc"))
-        .or_else(|| encoders.iter().find(|e| e.id == "libsvtav1"))
+        .find(|e| e.hw && e.codec == "hevc")
+        .or_else(|| encoders.iter().find(|e| e.hw && e.codec == "av1"))
+        .or_else(|| {
+            if cpu_threads >= 8 {
+                encoders.iter().find(|e| e.id == "libsvtav1")
+            } else {
+                encoders.iter().find(|e| e.id == "libx265")
+            }
+        })
         .or_else(|| encoders.iter().find(|e| e.id == "libx265"))
+        .or_else(|| encoders.iter().find(|e| e.id == "libsvtav1"))
+        .or_else(|| encoders.iter().find(|e| e.hw && e.codec == "h264"))
         .or_else(|| encoders.first())
         .map(|e| e.id.clone())
         .unwrap_or_else(|| "libx264".into());
+
+    let has_hw_modern = encoders
+        .iter()
+        .any(|e| e.id == recommended_encoder && e.hw && (e.codec == "av1" || e.codec == "hevc"));
+    let recommended_tier = if has_hw_modern || cpu_threads >= 8 {
+        "super".into()
+    } else {
+        "basic".into()
+    };
+    let recommended_audio = "copy".into();
 
     SystemCapabilities {
         ffmpeg_found: true,
@@ -273,8 +317,11 @@ pub async fn detect_capabilities_impl() -> SystemCapabilities {
         ffprobe_path: ffprobe.to_string_lossy().to_string(),
         ffmpeg_version,
         has_vmaf,
+        cpu_threads,
         encoders,
         recommended_encoder,
+        recommended_tier,
+        recommended_audio,
     }
 }
 

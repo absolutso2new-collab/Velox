@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { openPath } from "@tauri-apps/plugin-opener";
 import {
   Download,
   Film,
@@ -51,7 +50,8 @@ function estimateCompressedBytes(
   info: VideoInfo,
   tier: Tier,
   targetMb: number,
-  resolution: string
+  resolution: string,
+  trimRatio = 1
 ): { bytes: number; savedPct: number } {
   if (targetMb > 0) {
     const bytes = Math.round(targetMb * 1024 * 1024);
@@ -64,6 +64,7 @@ function estimateCompressedBytes(
   if (alreadyModern) ratio = Math.min(0.85, ratio * 1.45);
   if (resolution === "1080" && info.height > 1080) ratio *= 0.62;
   if (resolution === "720" && info.height > 720) ratio *= 0.48;
+  ratio *= Math.max(0.05, Math.min(1, trimRatio));
   const bytes = Math.max(1024 * 256, Math.round(info.size_bytes * ratio));
   const savedPct = Math.max(1, Math.min(95, Math.round((1 - bytes / Math.max(1, info.size_bytes)) * 100)));
   return { bytes, savedPct };
@@ -101,6 +102,10 @@ export default function App() {
     invoke<SystemCapabilities>("detect_capabilities").then((c) => {
       setCaps(c);
       if (c.recommended_encoder) setEncoder(c.recommended_encoder);
+      if (c.recommended_tier === "basic" || c.recommended_tier === "strong" || c.recommended_tier === "super") {
+        setTier(c.recommended_tier);
+      }
+      if (c.recommended_audio) setAudioMode(c.recommended_audio);
     });
   }, []);
 
@@ -315,7 +320,10 @@ export default function App() {
 
   const estimate = useMemo(() => {
     if (!activeItem) return null;
-    return estimateCompressedBytes(activeItem.info, tier, targetMb, resolution);
+    const dur = Math.max(0.5, activeItem.info.duration_sec);
+    const trimRatio =
+      dur > 2 ? Math.max(0.05, (activeItem.trimEnd - activeItem.trimStart) / dur) : 1;
+    return estimateCompressedBytes(activeItem.info, tier, targetMb, resolution, trimRatio);
   }, [activeItem, tier, targetMb, resolution]);
 
   const pendingCount = useMemo(
@@ -549,7 +557,7 @@ export default function App() {
                   <button
                     type="button"
                     className="primary-btn"
-                    onClick={() => openPath(activeItem.result!.output_path)}
+                    onClick={() => invoke("open_video_file", { path: activeItem.result!.output_path })}
                   >
                     <Play size={15} aria-hidden="true" />
                     {t.openVideo}
@@ -782,7 +790,7 @@ export default function App() {
             <span className="status-item">VMAF {caps.has_vmaf ? "ready" : "off"}</span>
           )}
         </div>
-        <span>v1.1.0 / {t.statusRight}</span>
+        <span>v1.2.0 / {t.statusRight}</span>
       </footer>
     </div>
   );

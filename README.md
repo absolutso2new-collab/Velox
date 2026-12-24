@@ -1,12 +1,18 @@
 <p align="center">
-  <img src="docs/icon.png" width="128" height="128" alt="Velox Icon" />
+  <img src="docs/icon.png" width="96" height="96" alt="Velox Icon" />
 </p>
 
 <h1 align="center">Velox</h1>
 
 <p align="center">
-  <strong>Local Studio Video Compressor — AV1 · HEVC · Smart VMAF Auto-Tune · No File Size Limits</strong><br />
-  Shrink 500 MB videos down to 75–100 MB with virtually zero visible quality loss, 100% offline.
+  <strong>Native Windows video compressor in Rust + Tauri v2 — shrink 10–100+ GB videos 4–7× locally with GPU HEVC/AV1 and Netflix VMAF auto-tuning.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/absolutso2new-collab/Velox/actions/workflows/release.yml"><img src="https://github.com/absolutso2new-collab/Velox/actions/workflows/release.yml/badge.svg" alt="Build Status" /></a>
+  <a href="https://github.com/absolutso2new-collab/Velox/releases"><img src="https://img.shields.io/github/v/release/absolutso2new-collab/Velox" alt="Release" /></a>
+  <img src="https://img.shields.io/badge/installer-1.8%20MB-2ea44f" alt="Installer Size" />
+  <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" />
 </p>
 
 <p align="center">
@@ -20,22 +26,37 @@
   <img src="docs/tour.gif" alt="Velox Demo" width="840" />
 </p>
 
-## Why Velox?
-- **No size limits (10 GB, 50 GB, 100+ GB):** Native Rust + Tauri v2 backend streams directly from disk via FFmpeg — near-zero RAM usage.
-- **Smart VMAF Auto-Tune:** Pick a perceptual quality target (`VMAF 95` lossless-like, `92` balanced 5–7×, `88` compact). Velox samples your video and binary-searches the smallest possible bitrate that preserves eye-level quality.
-- **Auto Hardware Acceleration:** Automatically probes and enables **AMD AMF (AV1 / HEVC / H.264)**, **NVIDIA NVENC**, **Intel QSV**, plus **SVT-AV1 10-bit** & **x265 10-bit** on CPU.
-- **3 Compression Modes:** Smart VMAF, Instant Quality (CRF/QP), and Exact Target Size (8 / 25 / 50 / 100 / 500 MB or custom).
-- **Batch Queue & Built-in Trim:** Drag & drop dozens of videos, trim start/end, adjust resolution/FPS/audio (Opus / AAC / Copy), and see exact `Before → After` savings.
-- **One-Click FFmpeg Setup:** Automatically detects local FFmpeg or downloads the official build in one click. 100% offline, zero telemetry.
+## Comparison
 
-## Download
-Grab the latest installer (`Velox-1.0.0-x64-setup.exe`) or portable executable from [GitHub Releases](https://github.com/absolutso2new-collab/Velox/releases).
+| Metric | Velox (Rust + Tauri v2) | HandBrake | Online Compressors |
+| :--- | :--- | :--- | :--- |
+| **Installer size** | **1.8 MB** | ~25 MB | N/A (upload required) |
+| **Idle RAM** | **~38 MB** | ~110 MB | ~250+ MB (browser tab) |
+| **Max file size** | **Unlimited (100+ GB disk stream)** | Unlimited | 500 MB free / paid cap |
+| **Perceptual VMAF auto-tune** | **Built-in (3-step binary search)** | Manual CRF | Fixed presets |
+| **Telemetry / Cloud upload** | **Zero (100% offline)** | Zero | Uploads video to servers |
 
-## Build from Source
+## Core Features
+- **Hardware-aware defaults:** Automatically probes **AMD AMF**, **NVIDIA NVENC**, **Intel QSV** (HEVC `hvc1` / AV1 / H.264) and CPU threads (`SVT-AV1 10-bit` / `x265`) to pick the fastest compatible encoder on startup.
+- **3-tier simplicity + Pro drawer:** Choose **Basic** (`VMAF 95`), **Strong** (`VMAF 88`), or **Super** (`VMAF 92`) with live estimated size & savings %, or expand Settings for exact MB target, resolution, FPS, container, and trim.
+- **Hardware-accelerated pipeline:** Uses `-hwaccel auto` decoding with clean CPU fallback and 3-step `libvmaf` (`n_subsample=8`) tuning.
+- **Direct disk streaming:** Handles 10 GB, 50 GB, and 100+ GB recordings without loading files into RAM; concurrent `stderr` draining prevents pipe deadlocks.
+- **One-click FFmpeg setup:** Uses local `ffmpeg`/`ffprobe` or downloads the official Windows build into `%LOCALAPPDATA%\Velox\bin` on demand.
+
+## Install
+1. **GitHub Releases (CI-built + SHA256SUMS):** Download `Velox_*_x64-setup.exe` or `Velox_*_x64_Portable.zip` from [Releases](https://github.com/absolutso2new-collab/Velox/releases).
+2. **Build from source:**
 ```bash
-npm install
+git clone https://github.com/absolutso2new-collab/Velox.git
+cd Velox
+npm ci
 npx tauri build
 ```
+
+## Security & Architecture
+- **Reproducible CI builds:** Every release binary and `SHA256SUMS.txt` is built publicly from this repository via [.github/workflows/release.yml](.github/workflows/release.yml) on GitHub's `windows-latest` runner.
+- **Zero telemetry & network transparency:** Velox makes **zero outbound network requests** during normal operation. The only optional network action is the explicit user-triggered "Install FFmpeg" button, which downloads the official Gyan FFmpeg archive via Windows `curl.exe` into `%LOCALAPPDATA%\Velox\bin`.
+- **Clean process & temp lifecycle:** Active `ffmpeg.exe` child processes are terminated automatically on cancel or window close, and temporary VMAF sample directories (`%TEMP%\velox_vmaf_*`) are cleaned up via RAII guards and on startup.
 
 ## License
 MIT © w3ritt

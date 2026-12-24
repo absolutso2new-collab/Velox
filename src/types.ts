@@ -12,8 +12,11 @@ export interface SystemCapabilities {
   ffprobe_path: string;
   ffmpeg_version: string;
   has_vmaf: boolean;
+  cpu_threads: number;
   encoders: EncoderInfo[];
   recommended_encoder: string;
+  recommended_tier: string;
+  recommended_audio: string;
 }
 
 export interface VideoInfo {
