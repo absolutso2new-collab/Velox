@@ -112,13 +112,6 @@ input:focus-visible {
   color: var(--text-primary);
 }
 
-.brand-ver {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
 .topbar-right {
   display: flex;
   align-items: center;

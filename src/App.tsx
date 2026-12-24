@@ -332,7 +332,6 @@ export default function App() {
         <div className="brand">
           <VeloxMark />
           <span className="brand-name">Velox</span>
-          <span className="brand-ver">1.1.0</span>
         </div>
 
         <div className="topbar-right">
@@ -783,7 +782,7 @@ export default function App() {
             <span className="status-item">VMAF {caps.has_vmaf ? "ready" : "off"}</span>
           )}
         </div>
-        <span>{t.statusRight}</span>
+        <span>v1.1.0 / {t.statusRight}</span>
       </footer>
     </div>
   );

@@ -8,7 +8,7 @@ References: **Linear**, **Raycast**, **DaVinci Resolve**, **CleanShot X**.
 ## 1. BAN LIST (Zero Tolerance)
 - **NO gradients** on buttons, text, icons, panels, or backgrounds (zero cyan-to-purple, zero radial glows).
 - **NO neon glows** (`box-shadow` with colored glow), glassmorphism (`backdrop-filter`), or colored outlines around cards.
-- **NO decorative pill badges** (`border-radius: 999px`) in the header (`GPU готов`, `VMAF ✓`, version pills). Hardware and engine status belong in the compact bottom system status bar using strict `6px` status dots and monospace text.
+- **NO decorative pill badges** (`border-radius: 999px`) in the header (`GPU готов`, `VMAF ✓`, version pills). Never show version numbers next to the app name in the header — keep only the clean brand name; place version only in GitHub release notes or tiny text in the bottom status bar.
 - **NO lightning bolts (⚡), sparkles (✨), rockets, or emojis** anywhere in the UI, buttons, or logo.
 - **NO giant empty dashed dropzone boxes** (`border-dashed`) with a bright CTA button floating in the center.
 - **NO nested boxes** (cards inside bordered cards inside bordered panels). Use `1px` hairline dividers to separate flat regions.
