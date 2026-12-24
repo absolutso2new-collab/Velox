@@ -25,9 +25,10 @@ export const dict: Record<Lang, Record<string, string>> = {
     compress: "Сжать",
     cancel: "Отменить",
     compressing: "Сжатие",
-    openVideo: "Открыть видео",
+    openVideo: "Открыть с помощью",
     showFolder: "В папке",
     compressMore: "Сжать ещё",
+    probeFailed: "Не удалось открыть файл",
     encoder: "Кодировщик",
     targetMb: "Точный размер (МБ, 0 = авто)",
     resolution: "Разрешение",
@@ -64,9 +65,10 @@ export const dict: Record<Lang, Record<string, string>> = {
     compress: "Compress",
     cancel: "Cancel",
     compressing: "Compressing",
-    openVideo: "Open video",
+    openVideo: "Open with...",
     showFolder: "Show in folder",
     compressMore: "Compress another",
+    probeFailed: "Failed to read file",
     encoder: "Encoder",
     targetMb: "Exact size (MB, 0 = auto)",
     resolution: "Resolution",
@@ -82,7 +84,7 @@ export const dict: Record<Lang, Record<string, string>> = {
 };
 
 export function formatBytes(bytes: number): string {
-  if (!bytes || bytes <= 0) return "0 B";
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB", "TB"];
   let val = bytes;
   let idx = 0;

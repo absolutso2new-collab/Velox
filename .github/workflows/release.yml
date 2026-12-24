@@ -39,12 +39,12 @@ jobs:
       - name: Package Portable ZIP and SHA256SUMS
         shell: pwsh
         run: |
-          $ver = (Get-Content package.json | ConvertFrom-Json).version
+          $ver = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
           New-Item -ItemType Directory -Force -Path release_dist | Out-Null
           $setup = "src-tauri/target/release/bundle/nsis/Velox_${ver}_x64-setup.exe"
           Copy-Item $setup "release_dist/Velox_${ver}_x64-setup.exe"
           Compress-Archive -Path "src-tauri/target/release/velox.exe" -DestinationPath "release_dist/Velox_${ver}_x64_Portable.zip" -Force
-          Get-FileHash release_dist/* -Algorithm SHA256 | ForEach-Object {
+          Get-ChildItem release_dist -File -Exclude SHA256SUMS.txt | Get-FileHash -Algorithm SHA256 | ForEach-Object {
             "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)"
           } | Set-Content -Encoding UTF8 "release_dist/SHA256SUMS.txt"
 

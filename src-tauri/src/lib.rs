@@ -6,7 +6,38 @@ use ffmpeg::{
     cleanup_stale_temp_dirs, detect_capabilities_impl, install_ffmpeg_impl, probe_video_impl,
     SystemCapabilities, VideoInfo,
 };
+use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri_plugin_opener::OpenerExt;
+
+const ALLOWED_VIDEO_EXTS: &[&str] = &[
+    "mp4", "mkv", "webm", "mov", "avi", "m4v", "ts", "mts", "mpg", "mpeg", "flv", "wmv",
+];
+
+fn strip_win_verbatim(p: &Path) -> String {
+    let s = p.to_string_lossy().to_string();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+fn validate_local_video_path(path: &str) -> Result<PathBuf, String> {
+    let canon = std::fs::canonicalize(path).map_err(|_| "Файл не найден".to_string())?;
+    if !canon.is_file() {
+        return Err("Указанный путь не является файлом".into());
+    }
+    let raw = canon.to_string_lossy();
+    if raw.starts_with(r"\\?\UNC\") || raw.starts_with(r"\\") && !raw.starts_with(r"\\?\") {
+        return Err("Сетевые UNC-пути запрещены".into());
+    }
+    let ext = canon
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !ALLOWED_VIDEO_EXTS.contains(&ext.as_str()) {
+        return Err("Неподдерживаемый тип файла".into());
+    }
+    Ok(canon)
+}
 
 #[tauri::command]
 async fn detect_capabilities() -> SystemCapabilities {
@@ -40,13 +71,17 @@ async fn cancel_compression(state: State<'_, EngineState>) -> Result<(), String>
 
 #[tauri::command]
 async fn open_video_file(path: String) -> Result<(), String> {
-    if !std::path::Path::new(&path).is_file() {
-        return Err("Файл не найден".into());
-    }
+    let canon = validate_local_video_path(&path)?;
+    let clean = strip_win_verbatim(&canon);
     #[cfg(windows)]
     {
-        std::process::Command::new("explorer")
-            .arg(&path)
+        use std::os::windows::process::CommandExt;
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let rundll = PathBuf::from(sys_root).join("System32").join("rundll32.exe");
+        std::process::Command::new(rundll)
+            .creation_flags(0x0800_0000)
+            .arg("shell32.dll,OpenAs_RunDLL")
+            .arg(&clean)
             .spawn()
             .map_err(|e| e.to_string())?;
     }
@@ -54,15 +89,12 @@ async fn open_video_file(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn reveal_in_folder(path: String) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        std::process::Command::new("explorer")
-            .args(["/select,", &path])
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+async fn reveal_in_folder(app: AppHandle, path: String) -> Result<(), String> {
+    let canon = validate_local_video_path(&path)?;
+    let clean = strip_win_verbatim(&canon);
+    app.opener()
+        .reveal_item_in_dir(&clean)
+        .map_err(|e| e.to_string())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

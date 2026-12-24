@@ -53,21 +53,29 @@ function estimateCompressedBytes(
   resolution: string,
   trimRatio = 1
 ): { bytes: number; savedPct: number } {
-  if (targetMb > 0) {
+  const orig = Math.max(1, info.size_bytes);
+  if (Number.isFinite(targetMb) && targetMb > 0) {
     const bytes = Math.round(targetMb * 1024 * 1024);
-    const pct = Math.max(0, Math.round((1 - bytes / Math.max(1, info.size_bytes)) * 100));
+    const pct = Math.round((1 - bytes / orig) * 100);
     return { bytes, savedPct: pct };
   }
   const codec = info.video_codec.toLowerCase();
   const alreadyModern = codec.includes("av1") || codec.includes("hevc") || codec.includes("h265");
   let ratio = tier === "basic" ? 0.44 : tier === "super" ? 0.24 : 0.16;
   if (alreadyModern) ratio = Math.min(0.85, ratio * 1.45);
-  if (resolution === "1080" && info.height > 1080) ratio *= 0.62;
-  if (resolution === "720" && info.height > 720) ratio *= 0.48;
+  const shortSide = Math.min(info.width || 9999, info.height || 9999);
+  if (resolution === "1080" && shortSide > 1080) ratio *= 0.62;
+  if (resolution === "720" && shortSide > 720) ratio *= 0.48;
   ratio *= Math.max(0.05, Math.min(1, trimRatio));
-  const bytes = Math.max(1024 * 256, Math.round(info.size_bytes * ratio));
-  const savedPct = Math.max(1, Math.min(95, Math.round((1 - bytes / Math.max(1, info.size_bytes)) * 100)));
+  const bytes = Math.max(1024 * 64, Math.min(orig, Math.round(orig * ratio)));
+  const savedPct = Math.max(0, Math.min(95, Math.round((1 - bytes / orig) * 100)));
   return { bytes, savedPct };
+}
+
+function folderLabel(dir: string, fallback: string): string {
+  if (!dir) return fallback;
+  const cleaned = dir.replace(/[\\/]+$/, "");
+  return cleaned.split(/[\\/]/).pop() || cleaned || fallback;
 }
 
 export default function App() {
@@ -77,19 +85,22 @@ export default function App() {
   const [caps, setCaps] = useState<SystemCapabilities | null>(null);
   const [installingFf, setInstallingFf] = useState(false);
   const [installMsg, setInstallMsg] = useState("");
+  const [probeError, setProbeError] = useState<string>("");
 
   const [queue, setQueue] = useState<QueueItem[]>([]);
-  const [activeIdx, setActiveIdx] = useState<number>(0);
+  const [activeId, setActiveId] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
-  const cancelRef = useRef(false);
 
-  // Clideo-style simple 3-tier selector + optional Pro drawer
+  const runningRef = useRef(false);
+  const cancelRef = useRef(false);
+  const ffmpegFoundRef = useRef(false);
+  const pickingRef = useRef(false);
+
   const [tier, setTier] = useState<Tier>("super");
   const [audioMode, setAudioMode] = useState<string>("copy");
   const [showPro, setShowPro] = useState<boolean>(false);
 
-  // Pro drawer controls
   const [encoder, setEncoder] = useState<string>("libsvtav1");
   const [targetMb, setTargetMb] = useState<number>(0);
   const [resolution, setResolution] = useState<string>("orig");
@@ -99,29 +110,67 @@ export default function App() {
   const [outputDir, setOutputDir] = useState<string>("");
 
   useEffect(() => {
-    invoke<SystemCapabilities>("detect_capabilities").then((c) => {
-      setCaps(c);
-      if (c.recommended_encoder) setEncoder(c.recommended_encoder);
-      if (c.recommended_tier === "basic" || c.recommended_tier === "strong" || c.recommended_tier === "super") {
-        setTier(c.recommended_tier);
-      }
-      if (c.recommended_audio) setAudioMode(c.recommended_audio);
-    });
+    ffmpegFoundRef.current = Boolean(caps?.ffmpeg_found);
+  }, [caps]);
+
+  useEffect(() => {
+    let alive = true;
+    invoke<SystemCapabilities>("detect_capabilities")
+      .then((c) => {
+        if (!alive) return;
+        setCaps(c);
+        if (c.recommended_encoder) setEncoder(c.recommended_encoder);
+        if (
+          c.recommended_tier === "basic" ||
+          c.recommended_tier === "strong" ||
+          c.recommended_tier === "super"
+        ) {
+          setTier(c.recommended_tier);
+        }
+        if (c.recommended_audio) setAudioMode(c.recommended_audio);
+      })
+      .catch(() => {
+        if (!alive) return;
+        setCaps({
+          ffmpeg_found: false,
+          ffmpeg_path: "",
+          ffprobe_path: "",
+          ffmpeg_version: "",
+          has_vmaf: false,
+          cpu_threads: 4,
+          encoders: [],
+          recommended_encoder: "libx264",
+          recommended_tier: "basic",
+          recommended_audio: "copy",
+        });
+      });
+    return () => {
+      alive = false;
+    };
   }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "o" && !isRunning) {
+      if (
+        !e.repeat &&
+        (e.ctrlKey || e.metaKey) &&
+        e.key.toLowerCase() === "o" &&
+        !runningRef.current &&
+        ffmpegFoundRef.current
+      ) {
         e.preventDefault();
         pickVideos();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isRunning]);
+  }, []);
 
   useEffect(() => {
+    let disposed = false;
+
     const unlistenProgress = listen<ProgressEvent>("velox-progress", (e) => {
+      if (disposed) return;
       const ev = e.payload;
       setQueue((prev) =>
         prev.map((item) => (item.id === ev.id ? { ...item, progress: ev } : item))
@@ -129,19 +178,27 @@ export default function App() {
     });
 
     const unlistenInstall = listen<string>("velox-ffmpeg-install", (e) => {
+      if (disposed) return;
       setInstallMsg(e.payload);
     });
 
     const unlistenDrop = listen<{ paths?: string[] }>("tauri://drag-drop", (e) => {
+      if (disposed) return;
       setIsDragging(false);
+      if (runningRef.current || !ffmpegFoundRef.current) return;
       const paths = e.payload?.paths;
       if (paths && paths.length > 0) addPaths(paths);
     });
 
-    const unlistenEnter = listen("tauri://drag-enter", () => setIsDragging(true));
-    const unlistenLeave = listen("tauri://drag-leave", () => setIsDragging(false));
+    const unlistenEnter = listen("tauri://drag-enter", () => {
+      if (!disposed && !runningRef.current && ffmpegFoundRef.current) setIsDragging(true);
+    });
+    const unlistenLeave = listen("tauri://drag-leave", () => {
+      if (!disposed) setIsDragging(false);
+    });
 
     return () => {
+      disposed = true;
       unlistenProgress.then((f) => f());
       unlistenInstall.then((f) => f());
       unlistenDrop.then((f) => f());
@@ -151,52 +208,72 @@ export default function App() {
   }, []);
 
   async function addPaths(paths: string[]) {
+    setProbeError("");
+    let lastAddedId: string | null = null;
     for (const p of paths) {
       try {
         const info = await invoke<VideoInfo>("probe_video", { path: p });
         const id = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const dur = Number.isFinite(info.duration_sec) && info.duration_sec > 0 ? info.duration_sec : 0;
         setQueue((prev) => {
-          if (prev.some((x) => x.info.path === info.path && x.status === "queued")) {
+          if (prev.some((x) => x.info.path === info.path && x.status !== "error")) {
             return prev;
           }
-          const next = [
+          lastAddedId = id;
+          return [
             ...prev,
             {
               id,
               info,
-              status: "queued" as const,
+              status: "queued",
               trimStart: 0,
-              trimEnd: Math.max(1, Math.floor(info.duration_sec)),
-              showTrim: false,
+              trimEnd: dur > 0 ? Math.ceil(dur) : 0,
             },
           ];
-          setActiveIdx(next.length - 1);
-          return next;
         });
       } catch (err) {
-        console.error("probe error", err);
+        setProbeError(`${t.probeFailed}: ${String(err)}`);
       }
+    }
+    if (lastAddedId && !runningRef.current) {
+      setActiveId(lastAddedId);
     }
   }
 
   async function pickVideos() {
-    const selected = await open({
-      multiple: true,
-      filters: [{ name: "Video", extensions: VIDEO_EXTS }],
-    });
-    if (!selected) return;
-    const list = Array.isArray(selected) ? selected : [selected];
-    await addPaths(list);
+    if (pickingRef.current || runningRef.current) return;
+    pickingRef.current = true;
+    try {
+      const selected = await open({
+        multiple: true,
+        filters: [{ name: "Video", extensions: VIDEO_EXTS }],
+      });
+      if (!selected) return;
+      const list = Array.isArray(selected) ? selected : [selected];
+      await addPaths(list);
+    } catch (err) {
+      setProbeError(String(err));
+    } finally {
+      pickingRef.current = false;
+    }
   }
 
   async function pickOutputFolder() {
-    const selected = await open({ directory: true, multiple: false });
-    if (typeof selected === "string") setOutputDir(selected);
+    if (pickingRef.current) return;
+    pickingRef.current = true;
+    try {
+      const selected = await open({ directory: true, multiple: false });
+      if (typeof selected === "string") setOutputDir(selected);
+    } catch {
+      // ignore dialog cancel
+    } finally {
+      pickingRef.current = false;
+    }
   }
 
   async function handleInstallFfmpeg() {
     setInstallingFf(true);
-    setInstallMsg("Downloading...");
+    setInstallMsg(t.installing);
     try {
       const c = await invoke<SystemCapabilities>("install_ffmpeg");
       setCaps(c);
@@ -209,102 +286,115 @@ export default function App() {
   }
 
   async function startCompression() {
-    if (isRunning) return;
+    if (runningRef.current) return;
     const targets = queue.filter(
       (q) => q.status === "queued" || q.status === "error" || q.status === "cancelled"
     );
     if (targets.length === 0) return;
 
+    runningRef.current = true;
     setIsRunning(true);
     cancelRef.current = false;
+    setProbeError("");
 
     const targetVmaf = tier === "basic" ? 95 : tier === "super" ? 92 : 88;
-    const qualityCrf = tier === "basic" ? 22 : tier === "super" ? 27 : 34;
+    const qualityCrf = tier === "basic" ? 24 : tier === "super" ? 28 : 34;
     const speedPreset = tier === "super" ? "max_compression" : "balanced";
-    const mode =
-      targetMb > 0 ? "target_size" : caps?.has_vmaf ? "vmaf" : "quality";
+    const mode = targetMb > 0 ? "target_size" : caps?.has_vmaf ? "vmaf" : "quality";
 
-    for (const item of targets) {
-      if (cancelRef.current) break;
+    try {
+      for (const item of targets) {
+        if (cancelRef.current) break;
 
-      const idx = queue.findIndex((x) => x.id === item.id);
-      if (idx >= 0) setActiveIdx(idx);
-
-      setQueue((prev) =>
-        prev.map((x) =>
-          x.id === item.id ? { ...x, status: "running", error: undefined, result: undefined } : x
-        )
-      );
-
-      try {
-        const hasTrim =
-          item.trimStart > 0.5 ||
-          (item.info.duration_sec > 2 && item.trimEnd < Math.floor(item.info.duration_sec) - 0.5);
-
-        const res = await invoke<CompressResult>("compress_video", {
-          req: {
-            id: item.id,
-            input_path: item.info.path,
-            output_dir: outputDir || null,
-            encoder,
-            mode,
-            target_vmaf: targetVmaf,
-            quality_crf: qualityCrf,
-            target_size_mb: targetMb > 0 ? targetMb : 50,
-            speed_preset: speedPreset,
-            resolution,
-            fps,
-            audio_mode: audioMode,
-            container,
-            trim_start: hasTrim ? item.trimStart : null,
-            trim_end: hasTrim ? item.trimEnd : null,
-            duration_sec: item.info.duration_sec,
-            keep_metadata: keepMetadata,
-          },
-        });
-
-        setQueue((prev) =>
-          prev.map((x) => (x.id === item.id ? { ...x, status: "done", result: res } : x))
-        );
-      } catch (err) {
-        const msg = String(err);
-        const isCancel = cancelRef.current || msg.includes("Отменено");
+        setActiveId(item.id);
         setQueue((prev) =>
           prev.map((x) =>
             x.id === item.id
-              ? {
-                  ...x,
-                  status: isCancel ? "cancelled" : "error",
-                  error: isCancel ? undefined : msg,
-                }
+              ? { ...x, status: "running", progress: undefined, error: undefined, result: undefined }
               : x
           )
         );
-        if (isCancel) break;
-      }
-    }
 
-    setIsRunning(false);
+        try {
+          const dur = item.info.duration_sec;
+          const trimStartActive = item.trimStart > 0.5;
+          const trimEndActive = dur > 2 && item.trimEnd > 0 && item.trimEnd < Math.floor(dur) - 0.5;
+
+          const res = await invoke<CompressResult>("compress_video", {
+            req: {
+              id: item.id,
+              input_path: item.info.path,
+              output_dir: outputDir || null,
+              encoder,
+              mode,
+              target_vmaf: targetVmaf,
+              quality_crf: qualityCrf,
+              target_size_mb: targetMb > 0 ? targetMb : 50,
+              speed_preset: speedPreset,
+              resolution,
+              fps,
+              audio_mode: audioMode,
+              container,
+              trim_start: trimStartActive ? item.trimStart : null,
+              trim_end: trimEndActive ? item.trimEnd : null,
+              duration_sec: dur,
+              audio_bitrate_kbps: item.info.audio_bitrate_kbps ?? 192,
+              rotation: item.info.rotation ?? 0,
+              keep_metadata: keepMetadata,
+            },
+          });
+
+          setQueue((prev) =>
+            prev.map((x) => (x.id === item.id ? { ...x, status: "done", result: res } : x))
+          );
+        } catch (err) {
+          const msg = String(err);
+          const isCancel = cancelRef.current || msg.includes("Отменено");
+          setQueue((prev) =>
+            prev.map((x) =>
+              x.id === item.id
+                ? {
+                    ...x,
+                    status: isCancel ? "cancelled" : "error",
+                    error: isCancel ? undefined : msg,
+                  }
+                : x
+            )
+          );
+          if (isCancel) break;
+        }
+      }
+    } finally {
+      runningRef.current = false;
+      setIsRunning(false);
+    }
   }
 
   async function stopCompression() {
     cancelRef.current = true;
-    await invoke("cancel_compression");
+    try {
+      await invoke("cancel_compression");
+    } catch {
+      // ignore if process already exited
+    }
   }
 
   function removeActiveOrReset() {
-    if (isRunning) {
+    if (runningRef.current) {
       stopCompression();
       return;
     }
-    setQueue((prev) => {
-      const next = prev.filter((_, i) => i !== activeIdx);
-      setActiveIdx(Math.max(0, Math.min(activeIdx, next.length - 1)));
-      return next;
-    });
+    if (!activeItem) return;
+    const targetId = activeItem.id;
+    const remaining = queue.filter((x) => x.id !== targetId);
+    setQueue(remaining);
+    setActiveId(remaining[0]?.id ?? null);
   }
 
-  const activeItem = queue[activeIdx] ?? queue[0] ?? null;
+  const activeItem = useMemo(
+    () => queue.find((x) => x.id === activeId) ?? queue[0] ?? null,
+    [queue, activeId]
+  );
 
   const activeEncoderInfo = useMemo(
     () => caps?.encoders.find((e) => e.id === encoder),
@@ -318,13 +408,17 @@ export default function App() {
     return v.split("-")[0];
   }, [caps]);
 
+  const activeTrimRatio = useMemo(() => {
+    if (!activeItem || activeItem.info.duration_sec <= 2) return 1;
+    const dur = activeItem.info.duration_sec;
+    const end = Math.min(dur, activeItem.trimEnd || dur);
+    return Math.max(0.05, Math.min(1, (end - activeItem.trimStart) / dur));
+  }, [activeItem]);
+
   const estimate = useMemo(() => {
     if (!activeItem) return null;
-    const dur = Math.max(0.5, activeItem.info.duration_sec);
-    const trimRatio =
-      dur > 2 ? Math.max(0.05, (activeItem.trimEnd - activeItem.trimStart) / dur) : 1;
-    return estimateCompressedBytes(activeItem.info, tier, targetMb, resolution, trimRatio);
-  }, [activeItem, tier, targetMb, resolution]);
+    return estimateCompressedBytes(activeItem.info, tier, targetMb, resolution, activeTrimRatio);
+  }, [activeItem, tier, targetMb, resolution, activeTrimRatio]);
 
   const pendingCount = useMemo(
     () =>
@@ -333,9 +427,15 @@ export default function App() {
     [queue]
   );
 
+  const doneCount = useMemo(() => queue.filter((q) => q.status === "done").length, [queue]);
+
+  const safePercent =
+    activeItem?.progress && Number.isFinite(activeItem.progress.percent)
+      ? Math.max(0, Math.min(100, activeItem.progress.percent))
+      : 0;
+
   return (
     <div className="app">
-      {/* Clean Top Bar */}
       <header className="topbar">
         <div className="brand">
           <VeloxMark />
@@ -352,11 +452,12 @@ export default function App() {
           <button
             type="button"
             className="ghost-btn"
+            disabled={isRunning}
             onClick={pickOutputFolder}
             title={outputDir || t.sameFolder}
           >
             <FolderOpen size={14} aria-hidden="true" />
-            {outputDir ? outputDir.split(/[\\/]/).pop() : t.sameFolder}
+            {folderLabel(outputDir, t.sameFolder)}
           </button>
           <button
             type="button"
@@ -368,7 +469,6 @@ export default function App() {
         </div>
       </header>
 
-      {/* Missing FFmpeg Notice */}
       {caps && !caps.ffmpeg_found && (
         <div className="notice-bar">
           <div className="notice-text">
@@ -387,10 +487,8 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Centered Stage */}
       <main className={`stage ${isDragging ? "dragging" : ""}`}>
         {!activeItem ? (
-          /* Screen 1: Clean Centered Hero (Clideo-style) */
           <section className="hero">
             <h1>{t.heroTitle}</h1>
             <p className="hero-sub">{t.heroSub}</p>
@@ -403,6 +501,7 @@ export default function App() {
               <Plus size={18} aria-hidden="true" />
               {t.pickFile}
             </button>
+            {probeError && <div className="error-box">{probeError}</div>}
             <div className="hero-formats">
               <span>mp4</span>
               <span>mkv</span>
@@ -413,26 +512,23 @@ export default function App() {
             </div>
           </section>
         ) : (
-          /* Screen 2 / 3 / 4: Focused Single Panel */
           <section className="compressor-panel">
-            {/* Batch tabs if multiple files */}
             {queue.length > 1 && (
               <div className="batch-strip">
-                {queue.map((q, idx) => (
+                {queue.map((q) => (
                   <button
                     type="button"
                     key={q.id}
-                    className={`batch-tab ${idx === activeIdx ? "active" : ""} ${q.status === "done" ? "done" : ""}`}
-                    onClick={() => setActiveIdx(idx)}
+                    className={`batch-tab ${q.id === activeItem.id ? "active" : ""} ${q.status}`}
+                    onClick={() => setActiveId(q.id)}
                   >
-                    <span>{q.info.file_name}</span>
+                    <span className="batch-tab-name">{q.info.file_name}</span>
                     <span className="mono">{formatBytes(q.info.size_bytes)}</span>
                   </button>
                 ))}
               </div>
             )}
 
-            {/* Card Header */}
             <div className="card-head">
               <div className="file-ident">
                 <div className="thumb-mini">
@@ -467,7 +563,9 @@ export default function App() {
                     <span className="metric-label">{t.estSize}</span>
                     <span className="metric-val">
                       ~{formatBytes(estimate.bytes)}
-                      <span className="pct">(-{estimate.savedPct}%)</span>
+                      {estimate.savedPct > 0 && (
+                        <span className="pct">(-{estimate.savedPct}%)</span>
+                      )}
                     </span>
                   </div>
                 )}
@@ -483,23 +581,20 @@ export default function App() {
               </button>
             </div>
 
-            {/* State: Running Progress (Clideo-style minimal green bar) */}
             {activeItem.status === "running" ? (
               <div className="progress-view">
                 <div className="progress-title">
-                  {t.compressing}:{" "}
-                  <span className="mono">
-                    {activeItem.progress ? `${Math.round(activeItem.progress.percent)}%` : "0%"}
-                  </span>
+                  {t.compressing}
+                  {queue.length > 1
+                    ? ` (${Math.min(doneCount + 1, queue.length)}/${queue.length})`
+                    : ""}
+                  : <span className="mono">{Math.round(safePercent)}%</span>
                 </div>
                 <div className="progress-track">
                   <div
                     className="progress-fill"
                     style={{
-                      transform: `scaleX(${Math.max(
-                        0.02,
-                        Math.min(1, (activeItem.progress?.percent ?? 0) / 100)
-                      )})`,
+                      transform: `scaleX(${Math.max(0.02, safePercent / 100)})`,
                     }}
                   />
                 </div>
@@ -515,32 +610,46 @@ export default function App() {
                 </button>
               </div>
             ) : activeItem.status === "done" && activeItem.result ? (
-              /* State: Done */
               <div className="done-view">
                 <div className="done-banner">
                   <div className="done-nums">
-                    <span className="done-old">{formatBytes(activeItem.result.input_size_bytes)}</span>
-                    <span className="done-new">{formatBytes(activeItem.result.output_size_bytes)}</span>
-                    <span className="done-saved">
-                      {activeItem.result.saved_percent >= 0
-                        ? `-${activeItem.result.saved_percent}%`
-                        : `+${Math.abs(activeItem.result.saved_percent)}%`}
+                    <span className="done-old">
+                      {formatBytes(activeItem.result.input_size_bytes)}
                     </span>
+                    <span className="done-new">
+                      {formatBytes(activeItem.result.output_size_bytes)}
+                    </span>
+                    {Number.isFinite(activeItem.result.saved_percent) && (
+                      <span
+                        className={`done-saved ${activeItem.result.saved_percent < 0 ? "worse" : ""}`}
+                      >
+                        {activeItem.result.saved_percent >= 0
+                          ? `-${activeItem.result.saved_percent}%`
+                          : `+${Math.abs(activeItem.result.saved_percent)}%`}
+                      </span>
+                    )}
                   </div>
                   <div className="done-meta">
-                    {activeItem.result.measured_vmaf && (
-                      <span>VMAF {activeItem.result.measured_vmaf.toFixed(1)}</span>
-                    )}
+                    {activeItem.result.measured_vmaf != null &&
+                      activeItem.result.measured_vmaf > 0 && (
+                        <span>VMAF {activeItem.result.measured_vmaf.toFixed(1)}</span>
+                      )}
                     <span>{activeItem.result.elapsed_sec}s</span>
                   </div>
                 </div>
+
+                {probeError && <div className="error-box">{probeError}</div>}
 
                 <div className="done-actions">
                   <div className="done-left-btns">
                     <button
                       type="button"
                       className="ghost-btn"
-                      onClick={() => invoke("reveal_in_folder", { path: activeItem.result!.output_path })}
+                      onClick={() =>
+                        invoke("reveal_in_folder", {
+                          path: activeItem.result!.output_path,
+                        }).catch((e) => setProbeError(String(e)))
+                      }
                     >
                       <FolderOpen size={14} aria-hidden="true" />
                       {t.showFolder}
@@ -548,7 +657,12 @@ export default function App() {
                     <button
                       type="button"
                       className="ghost-btn"
-                      onClick={() => setQueue([])}
+                      disabled={isRunning}
+                      onClick={() => {
+                        setQueue([]);
+                        setActiveId(null);
+                        setProbeError("");
+                      }}
                     >
                       {t.compressMore}
                     </button>
@@ -557,7 +671,11 @@ export default function App() {
                   <button
                     type="button"
                     className="primary-btn"
-                    onClick={() => invoke("open_video_file", { path: activeItem.result!.output_path })}
+                    onClick={() =>
+                      invoke("open_video_file", {
+                        path: activeItem.result!.output_path,
+                      }).catch((e) => setProbeError(String(e)))
+                    }
                   >
                     <Play size={15} aria-hidden="true" />
                     {t.openVideo}
@@ -565,22 +683,36 @@ export default function App() {
                 </div>
               </div>
             ) : (
-              /* State: Ready to Compress (3 Clideo-style Tier Cards) */
               <>
                 <div className="card-body">
                   <div className="tier-grid">
-                    {(
-                      [
-                        { id: "basic" as const, name: t.tierBasic, desc: t.tierBasicDesc, tag: "" },
-                        { id: "strong" as const, name: t.tierStrong, desc: t.tierStrongDesc, tag: "" },
-                        { id: "super" as const, name: t.tierSuper, desc: t.tierSuperDesc, tag: t.tierSuperTag },
-                      ]
-                    ).map((card) => {
-                      const est = estimateCompressedBytes(activeItem.info, card.id, 0, resolution);
+                    {[
+                      { id: "basic" as const, name: t.tierBasic, desc: t.tierBasicDesc, tag: "" },
+                      {
+                        id: "strong" as const,
+                        name: t.tierStrong,
+                        desc: t.tierStrongDesc,
+                        tag: "",
+                      },
+                      {
+                        id: "super" as const,
+                        name: t.tierSuper,
+                        desc: t.tierSuperDesc,
+                        tag: t.tierSuperTag,
+                      },
+                    ].map((card) => {
+                      const est = estimateCompressedBytes(
+                        activeItem.info,
+                        card.id,
+                        0,
+                        resolution,
+                        activeTrimRatio
+                      );
                       return (
                         <button
                           type="button"
                           key={card.id}
+                          disabled={isRunning}
                           className={`tier-option ${tier === card.id ? "active" : ""}`}
                           onClick={() => {
                             setTier(card.id);
@@ -600,9 +732,9 @@ export default function App() {
                     })}
                   </div>
 
-                  {activeItem.status === "error" && activeItem.error && (
-                    <div className="error-box">{activeItem.error}</div>
-                  )}
+                  {(activeItem.status === "error" && activeItem.error) || probeError ? (
+                    <div className="error-box">{activeItem.error || probeError}</div>
+                  ) : null}
 
                   <div className="card-footer">
                     <div className="footer-controls">
@@ -611,6 +743,7 @@ export default function App() {
                         <select
                           id="audio-select"
                           className="inline-select"
+                          disabled={isRunning}
                           value={audioMode}
                           onChange={(e) => setAudioMode(e.target.value)}
                         >
@@ -624,6 +757,7 @@ export default function App() {
                       <button
                         type="button"
                         className="ghost-btn"
+                        disabled={isRunning}
                         onClick={() => setShowPro((v) => !v)}
                       >
                         <SlidersHorizontal size={13} aria-hidden="true" />
@@ -634,7 +768,7 @@ export default function App() {
                     <button
                       type="button"
                       className="primary-btn"
-                      disabled={!caps?.ffmpeg_found || pendingCount === 0}
+                      disabled={isRunning || !caps?.ffmpeg_found || pendingCount === 0}
                       onClick={startCompression}
                     >
                       {t.compress}
@@ -643,7 +777,6 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Optional Pro Settings Drawer */}
                 {showPro && (
                   <div className="pro-drawer">
                     <div className="pro-grid">
@@ -651,6 +784,7 @@ export default function App() {
                         <label htmlFor="enc-sel">{t.encoder}</label>
                         <select
                           id="enc-sel"
+                          disabled={isRunning}
                           value={encoder}
                           onChange={(e) => setEncoder(e.target.value)}
                         >
@@ -666,16 +800,21 @@ export default function App() {
                         <input
                           id="mb-inp"
                           type="number"
+                          disabled={isRunning}
                           min={0}
                           max={100000}
                           value={targetMb}
-                          onChange={(e) => setTargetMb(Math.max(0, Number(e.target.value)))}
+                          onChange={(e) => {
+                            const v = Number(e.target.value);
+                            setTargetMb(Number.isFinite(v) ? Math.max(0, v) : 0);
+                          }}
                         />
                       </div>
                       <div className="pro-field">
                         <label htmlFor="res-sel">{t.resolution}</label>
                         <select
                           id="res-sel"
+                          disabled={isRunning}
                           value={resolution}
                           onChange={(e) => setResolution(e.target.value)}
                         >
@@ -690,6 +829,7 @@ export default function App() {
                         <label htmlFor="fps-sel">{t.fps}</label>
                         <select
                           id="fps-sel"
+                          disabled={isRunning}
                           value={fps}
                           onChange={(e) => setFps(e.target.value)}
                         >
@@ -702,6 +842,7 @@ export default function App() {
                         <label htmlFor="cnt-sel">{t.container}</label>
                         <select
                           id="cnt-sel"
+                          disabled={isRunning}
                           value={container}
                           onChange={(e) => setContainer(e.target.value)}
                         >
@@ -714,6 +855,7 @@ export default function App() {
                         <label className="check-row">
                           <input
                             type="checkbox"
+                            disabled={isRunning}
                             checked={keepMetadata}
                             onChange={(e) => setKeepMetadata(e.target.checked)}
                           />
@@ -728,15 +870,20 @@ export default function App() {
                           <span className="mono">IN {formatTime(activeItem.trimStart)}</span>
                           <input
                             type="range"
+                            disabled={isRunning}
                             min={0}
                             max={Math.max(1, Math.floor(activeItem.info.duration_sec) - 1)}
                             value={activeItem.trimStart}
                             onChange={(e) => {
                               const val = Number(e.target.value);
+                              const tid = activeItem.id;
                               setQueue((prev) =>
-                                prev.map((x, i) =>
-                                  i === activeIdx
-                                    ? { ...x, trimStart: Math.min(val, x.trimEnd - 1) }
+                                prev.map((x) =>
+                                  x.id === tid
+                                    ? {
+                                        ...x,
+                                        trimStart: Math.min(val, Math.max(1, x.trimEnd) - 1),
+                                      }
                                     : x
                                 )
                               );
@@ -747,14 +894,16 @@ export default function App() {
                           <span className="mono">OUT {formatTime(activeItem.trimEnd)}</span>
                           <input
                             type="range"
+                            disabled={isRunning}
                             min={1}
-                            max={Math.max(1, Math.floor(activeItem.info.duration_sec))}
+                            max={Math.max(1, Math.ceil(activeItem.info.duration_sec))}
                             value={activeItem.trimEnd}
                             onChange={(e) => {
                               const val = Number(e.target.value);
+                              const tid = activeItem.id;
                               setQueue((prev) =>
-                                prev.map((x, i) =>
-                                  i === activeIdx
+                                prev.map((x) =>
+                                  x.id === tid
                                     ? { ...x, trimEnd: Math.max(val, x.trimStart + 1) }
                                     : x
                                 )
@@ -772,12 +921,11 @@ export default function App() {
         )}
       </main>
 
-      {/* Minimal Status Bar */}
       <footer className="statusbar">
         <div className="status-left">
           <span className="status-item">
             <span className={`live-dot ${caps?.ffmpeg_found ? "" : "err"}`} />
-            {caps?.ffmpeg_found ? `FFmpeg ${ffmpegShortVer || "OK"}` : "FFmpeg missing"}
+            {caps?.ffmpeg_found ? `FFmpeg ${ffmpegShortVer || "OK"}` : "FFmpeg"}
           </span>
           {activeEncoderInfo && (
             <span className="status-item">
@@ -790,7 +938,7 @@ export default function App() {
             <span className="status-item">VMAF {caps.has_vmaf ? "ready" : "off"}</span>
           )}
         </div>
-        <span>v1.2.0 / {t.statusRight}</span>
+        <span>v1.2.1 / {t.statusRight}</span>
       </footer>
     </div>
   );

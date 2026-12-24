@@ -30,6 +30,8 @@ export interface VideoInfo {
   video_codec: string;
   audio_codec: string;
   bitrate_kbps: number;
+  audio_bitrate_kbps: number;
+  rotation: number;
   is_hdr: boolean;
   thumbnail_data_url?: string | null;
 }
@@ -66,9 +68,6 @@ export interface QueueItem {
   error?: string;
   trimStart: number;
   trimEnd: number;
-  showTrim: boolean;
 }
 
-export type Mode = "vmaf" | "quality" | "target_size";
-export type SpeedPreset = "fast" | "balanced" | "max_compression";
 export type Lang = "ru" | "en";

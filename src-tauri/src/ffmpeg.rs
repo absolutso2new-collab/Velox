@@ -53,18 +53,27 @@ pub struct VideoInfo {
     pub video_codec: String,
     pub audio_codec: String,
     pub bitrate_kbps: u64,
+    pub audio_bitrate_kbps: u64,
+    pub rotation: i32,
     pub is_hdr: bool,
     pub thumbnail_data_url: Option<String>,
 }
 
-pub fn local_ffmpeg_dir() -> PathBuf {
+pub fn local_ffmpeg_dir() -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            return PathBuf::from(local).join("Velox").join("bin");
+            let p = PathBuf::from(local).join("Velox").join("bin");
+            if p.is_absolute() {
+                return Ok(p);
+            }
         }
+        Err("LOCALAPPDATA не задан".into())
     }
-    std::env::temp_dir().join("velox_bin")
+    #[cfg(not(windows))]
+    {
+        Err("Неподдерживаемая ОС".into())
+    }
 }
 
 fn find_binary(name: &str) -> Option<PathBuf> {
@@ -88,14 +97,19 @@ fn find_binary(name: &str) -> Option<PathBuf> {
     }
 
     // 2. %LOCALAPPDATA%\Velox\bin
-    let local_p = local_ffmpeg_dir().join(&exe_name);
-    if local_p.is_file() {
-        return Some(local_p);
+    if let Ok(local_dir) = local_ffmpeg_dir() {
+        let local_p = local_dir.join(&exe_name);
+        if local_p.is_file() {
+            return Some(local_p);
+        }
     }
 
-    // 3. PATH
+    // 3. Absolute directories in PATH only (prevents CWD hijacking)
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
+            if !dir.is_absolute() {
+                continue;
+            }
             let candidate = dir.join(&exe_name);
             if candidate.is_file() {
                 return Some(candidate);
@@ -108,14 +122,12 @@ fn find_binary(name: &str) -> Option<PathBuf> {
 
 pub fn resolve_binaries() -> Option<(PathBuf, PathBuf)> {
     let ffmpeg = find_binary("ffmpeg")?;
-    let ffprobe = find_binary("ffprobe").unwrap_or_else(|| {
-        let mut p = ffmpeg.clone();
-        #[cfg(windows)]
-        p.set_file_name("ffprobe.exe");
-        #[cfg(not(windows))]
-        p.set_file_name("ffprobe");
-        p
-    });
+    // Strictly resolve ffprobe from the exact same directory as ffmpeg
+    let mut ffprobe = ffmpeg.clone();
+    #[cfg(windows)]
+    ffprobe.set_file_name("ffprobe.exe");
+    #[cfg(not(windows))]
+    ffprobe.set_file_name("ffprobe");
     if ffprobe.is_file() {
         Some((ffmpeg, ffprobe))
     } else {
@@ -126,6 +138,7 @@ pub fn resolve_binaries() -> Option<(PathBuf, PathBuf)> {
 async fn test_encoder(ffmpeg: &Path, encoder_id: &str) -> bool {
     let mut cmd = Command::new(ffmpeg);
     hide_window(&mut cmd);
+    cmd.kill_on_drop(true);
     cmd.args([
         "-hide_banner",
         "-loglevel",
@@ -327,19 +340,26 @@ pub async fn detect_capabilities_impl() -> SystemCapabilities {
 
 pub async fn probe_video_impl(path: &str) -> Result<VideoInfo, String> {
     let (ffmpeg, ffprobe) = resolve_binaries().ok_or("FFmpeg не найден")?;
-    let p = Path::new(path);
-    if !p.is_file() {
+    let canon = std::fs::canonicalize(path).map_err(|_| format!("Файл не найден: {path}"))?;
+    if !canon.is_file() {
         return Err(format!("Файл не найден: {path}"));
     }
-    let meta = std::fs::metadata(p).map_err(|e| e.to_string())?;
+    let clean_path = canon
+        .to_string_lossy()
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&canon.to_string_lossy())
+        .to_string();
+
+    let meta = std::fs::metadata(&canon).map_err(|e| e.to_string())?;
     let size_bytes = meta.len();
-    let file_name = p
+    let file_name = canon
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| path.to_string());
+        .unwrap_or_else(|| clean_path.clone());
 
     let mut cmd = Command::new(&ffprobe);
     hide_window(&mut cmd);
+    cmd.kill_on_drop(true);
     let out = cmd
         .args([
             "-v",
@@ -348,7 +368,8 @@ pub async fn probe_video_impl(path: &str) -> Result<VideoInfo, String> {
             "json",
             "-show_format",
             "-show_streams",
-            path,
+            "-i",
+            &clean_path,
         ])
         .output()
         .await
@@ -361,33 +382,30 @@ pub async fn probe_video_impl(path: &str) -> Result<VideoInfo, String> {
     let v: serde_json::Value =
         serde_json::from_slice(&out.stdout).map_err(|e| format!("Ошибка JSON ffprobe: {e}"))?;
 
-    let duration_sec = v["format"]["duration"]
+    let mut duration_sec = v["format"]["duration"]
         .as_str()
         .and_then(|s| s.parse::<f64>().ok())
         .unwrap_or(0.0);
-
-    let bitrate_kbps = v["format"]["bit_rate"]
-        .as_str()
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(|b| b / 1000)
-        .unwrap_or_else(|| {
-            if duration_sec > 0.1 {
-                ((size_bytes as f64 * 8.0) / duration_sec / 1000.0) as u64
-            } else {
-                0
-            }
-        });
 
     let mut width = 0u32;
     let mut height = 0u32;
     let mut fps = 0.0f64;
     let mut video_codec = String::from("unknown");
     let mut audio_codec = String::from("none");
+    let mut audio_bitrate_kbps = 0u64;
+    let mut rotation: i32 = 0;
     let mut is_hdr = false;
 
     if let Some(streams) = v["streams"].as_array() {
         for s in streams {
             let ctype = s["codec_type"].as_str().unwrap_or("");
+            if duration_sec <= 0.0 {
+                if let Some(sd) = s["duration"].as_str().and_then(|d| d.parse::<f64>().ok()) {
+                    if sd > 0.0 {
+                        duration_sec = sd;
+                    }
+                }
+            }
             if ctype == "video" && width == 0 {
                 width = s["width"].as_u64().unwrap_or(0) as u32;
                 height = s["height"].as_u64().unwrap_or(0) as u32;
@@ -404,22 +422,48 @@ pub async fn probe_video_impl(path: &str) -> Result<VideoInfo, String> {
                         fps = (n / d * 100.0).round() / 100.0;
                     }
                 }
+                if let Some(rot) = s["tags"]["rotate"].as_str().and_then(|r| r.parse::<i32>().ok()) {
+                    rotation = rot;
+                } else if let Some(sd_list) = s["side_data_list"].as_array() {
+                    for sd in sd_list {
+                        if let Some(rot) = sd["rotation"].as_i64() {
+                            rotation = rot as i32;
+                            break;
+                        }
+                    }
+                }
+                if rotation.abs() % 180 == 90 {
+                    std::mem::swap(&mut width, &mut height);
+                }
                 let transfer = s["color_transfer"].as_str().unwrap_or("");
-                let pix_fmt = s["pix_fmt"].as_str().unwrap_or("");
-                is_hdr = transfer.contains("smpte2084")
-                    || transfer.contains("arib-std-b67")
-                    || pix_fmt.contains("10le")
-                    || pix_fmt.contains("p010");
+                is_hdr = transfer.contains("smpte2084") || transfer.contains("arib-std-b67");
             } else if ctype == "audio" && audio_codec == "none" {
                 audio_codec = s["codec_name"].as_str().unwrap_or("none").to_uppercase();
+                audio_bitrate_kbps = s["bit_rate"]
+                    .as_str()
+                    .and_then(|b| b.parse::<u64>().ok())
+                    .map(|b| b / 1000)
+                    .unwrap_or(192);
             }
         }
     }
 
-    let thumbnail_data_url = generate_thumbnail(&ffmpeg, path, duration_sec).await;
+    let bitrate_kbps = v["format"]["bit_rate"]
+        .as_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|b| b / 1000)
+        .unwrap_or_else(|| {
+            if duration_sec > 0.1 {
+                ((size_bytes as f64 * 8.0) / duration_sec / 1000.0) as u64
+            } else {
+                0
+            }
+        });
+
+    let thumbnail_data_url = generate_thumbnail(&ffmpeg, &clean_path, duration_sec).await;
 
     Ok(VideoInfo {
-        path: path.to_string(),
+        path: clean_path,
         file_name,
         size_bytes,
         duration_sec,
@@ -429,6 +473,8 @@ pub async fn probe_video_impl(path: &str) -> Result<VideoInfo, String> {
         video_codec,
         audio_codec,
         bitrate_kbps,
+        audio_bitrate_kbps,
+        rotation,
         is_hdr,
         thumbnail_data_url,
     })
@@ -442,6 +488,7 @@ async fn generate_thumbnail(ffmpeg: &Path, path: &str, duration_sec: f64) -> Opt
     };
     let mut cmd = Command::new(ffmpeg);
     hide_window(&mut cmd);
+    cmd.kill_on_drop(true);
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         cmd.args([
@@ -500,21 +547,45 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+struct CleanupDir(PathBuf);
+impl Drop for CleanupDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 pub async fn install_ffmpeg_impl(app: &tauri::AppHandle) -> Result<SystemCapabilities, String> {
-    let bin_dir = local_ffmpeg_dir();
+    let bin_dir = local_ffmpeg_dir()?;
     std::fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
     let zip_path = bin_dir.join("ffmpeg_download.zip");
     let extract_dir = bin_dir.join("tmp_extract");
     let _ = std::fs::remove_dir_all(&extract_dir);
     std::fs::create_dir_all(&extract_dir).map_err(|e| e.to_string())?;
+    let _guard = CleanupDir(extract_dir.clone());
 
-    let _ = app.emit("velox-ffmpeg-install", "Скачивание FFmpeg (Gyan Full с AV1/VMAF)...");
+    let _ = app.emit("velox-ffmpeg-install", "Скачивание FFmpeg Full (AV1 + VMAF)...");
 
-    let url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
-    let mut dl = Command::new("curl.exe");
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let curl_exe = PathBuf::from(&sys_root).join("System32").join("curl.exe");
+    let tar_exe = PathBuf::from(&sys_root).join("System32").join("tar.exe");
+
+    let url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-full.zip";
+    let mut dl = Command::new(&curl_exe);
     hide_window(&mut dl);
+    dl.kill_on_drop(true);
     let status = dl
-        .args(["-L", "-f", "--retry", "2", "-o", &zip_path.to_string_lossy(), url])
+        .args([
+            "-L",
+            "-f",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "--retry",
+            "2",
+            "-o",
+            &zip_path.to_string_lossy(),
+            url,
+        ])
         .status()
         .await
         .map_err(|e| format!("Ошибка curl: {e}"))?;
@@ -526,8 +597,9 @@ pub async fn install_ffmpeg_impl(app: &tauri::AppHandle) -> Result<SystemCapabil
 
     let _ = app.emit("velox-ffmpeg-install", "Распаковка ffmpeg.exe и ffprobe.exe...");
 
-    let mut tar = Command::new("tar");
+    let mut tar = Command::new(&tar_exe);
     hide_window(&mut tar);
+    tar.kill_on_drop(true);
     let t_status = tar
         .args([
             "-xf",
@@ -541,19 +613,30 @@ pub async fn install_ffmpeg_impl(app: &tauri::AppHandle) -> Result<SystemCapabil
 
     let _ = std::fs::remove_file(&zip_path);
     if !t_status.success() {
-        let _ = std::fs::remove_dir_all(&extract_dir);
         return Err("Не удалось распаковать архив FFmpeg".into());
     }
 
-    // Find ffmpeg.exe & ffprobe.exe inside extracted tree
+    let canon_extract = std::fs::canonicalize(&extract_dir).map_err(|e| e.to_string())?;
     let mut found_ff = None;
     let mut found_fp = None;
     if let Ok(entries) = std::fs::read_dir(&extract_dir) {
         for e in entries.flatten() {
             let bdir = e.path().join("bin");
-            if bdir.join("ffmpeg.exe").is_file() {
-                found_ff = Some(bdir.join("ffmpeg.exe"));
-                found_fp = Some(bdir.join("ffprobe.exe"));
+            let ff = bdir.join("ffmpeg.exe");
+            let fp = bdir.join("ffprobe.exe");
+            if ff.symlink_metadata().map(|m| m.file_type().is_file()).unwrap_or(false)
+                && std::fs::canonicalize(&ff)
+                    .map(|c| c.starts_with(&canon_extract))
+                    .unwrap_or(false)
+            {
+                found_ff = Some(ff);
+                if fp.symlink_metadata().map(|m| m.file_type().is_file()).unwrap_or(false)
+                    && std::fs::canonicalize(&fp)
+                        .map(|c| c.starts_with(&canon_extract))
+                        .unwrap_or(false)
+                {
+                    found_fp = Some(fp);
+                }
                 break;
             }
         }
@@ -561,14 +644,10 @@ pub async fn install_ffmpeg_impl(app: &tauri::AppHandle) -> Result<SystemCapabil
 
     if let (Some(ff), Some(fp)) = (found_ff, found_fp) {
         std::fs::copy(&ff, bin_dir.join("ffmpeg.exe")).map_err(|e| e.to_string())?;
-        if fp.is_file() {
-            std::fs::copy(&fp, bin_dir.join("ffprobe.exe")).map_err(|e| e.to_string())?;
-        }
-        let _ = std::fs::remove_dir_all(&extract_dir);
+        std::fs::copy(&fp, bin_dir.join("ffprobe.exe")).map_err(|e| e.to_string())?;
         let _ = app.emit("velox-ffmpeg-install", "Готово!");
         Ok(detect_capabilities_impl().await)
     } else {
-        let _ = std::fs::remove_dir_all(&extract_dir);
-        Err("В архиве не найден ffmpeg.exe".into())
+        Err("В архиве не найдены ffmpeg.exe / ffprobe.exe".into())
     }
 }

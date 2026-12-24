@@ -1,5 +1,6 @@
 use crate::ffmpeg::{hide_window, resolve_binaries};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,24 +10,43 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
+const ALLOWED_ENCODERS: &[&str] = &[
+    "av1_nvenc",
+    "av1_amf",
+    "av1_qsv",
+    "hevc_nvenc",
+    "hevc_amf",
+    "hevc_qsv",
+    "h264_nvenc",
+    "h264_amf",
+    "h264_qsv",
+    "libsvtav1",
+    "libx265",
+    "libx264",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompressJobRequest {
     pub id: String,
     pub input_path: String,
     pub output_dir: Option<String>,
-    pub encoder: String,          // e.g. "av1_amf", "libsvtav1", "hevc_nvenc", "libx265"
-    pub mode: String,             // "vmaf" | "quality" | "target_size"
-    pub target_vmaf: f64,         // e.g. 95.0, 92.0, 88.0
-    pub quality_crf: u32,         // 14..45 (lower = better)
-    pub target_size_mb: f64,      // e.g. 50.0, 100.0
-    pub speed_preset: String,     // "fast" | "balanced" | "max_compression"
-    pub resolution: String,       // "orig" | "2160" | "1440" | "1080" | "720"
-    pub fps: String,              // "orig" | "60" | "30"
-    pub audio_mode: String,       // "opus_128" | "aac_192" | "aac_128" | "copy" | "none"
-    pub container: String,        // "mp4" | "mkv" | "webm"
-    pub trim_start: Option<f64>,  // seconds
-    pub trim_end: Option<f64>,    // seconds
+    pub encoder: String,
+    pub mode: String, // "vmaf" | "quality" | "target_size"
+    pub target_vmaf: f64,
+    pub quality_crf: u32,
+    pub target_size_mb: f64,
+    pub speed_preset: String, // "fast" | "balanced" | "max_compression"
+    pub resolution: String,   // "orig" | "2160" | "1440" | "1080" | "720"
+    pub fps: String,          // "orig" | "60" | "30"
+    pub audio_mode: String,   // "opus_128" | "aac_192" | "aac_128" | "copy" | "none"
+    pub container: String,    // "mp4" | "mkv" | "webm"
+    pub trim_start: Option<f64>,
+    pub trim_end: Option<f64>,
     pub duration_sec: f64,
+    #[serde(default)]
+    pub audio_bitrate_kbps: u64,
+    #[serde(default)]
+    pub rotation: i32,
     pub keep_metadata: bool,
 }
 
@@ -57,6 +77,7 @@ pub struct CompressResult {
 
 pub struct EngineState {
     pub cancelled: Arc<AtomicBool>,
+    pub busy: Arc<AtomicBool>,
     pub active_pid: Arc<Mutex<Option<u32>>>,
 }
 
@@ -64,8 +85,23 @@ impl Default for EngineState {
     fn default() -> Self {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
+            busy: Arc::new(AtomicBool::new(false)),
             active_pid: Arc::new(Mutex::new(None)),
         }
+    }
+}
+
+struct BusyGuard(Arc<AtomicBool>);
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -75,30 +111,50 @@ pub async fn kill_active_process(state: &EngineState) {
     if let Some(pid) = pid_opt {
         #[cfg(windows)]
         {
-            let mut k = Command::new("taskkill");
+            let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+            let taskkill = PathBuf::from(sys_root).join("System32").join("taskkill.exe");
+            let mut k = Command::new(taskkill);
             hide_window(&mut k);
             let _ = k.args(["/PID", &pid.to_string(), "/T", "/F"]).status().await;
         }
         #[cfg(not(windows))]
         {
-            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status().await;
+            let _ = Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .status()
+                .await;
         }
     }
 }
 
-fn build_output_path(req: &CompressJobRequest) -> PathBuf {
-    let input = Path::new(&req.input_path);
-    let stem = input
+fn strip_win_verbatim(p: &Path) -> String {
+    let s = p.to_string_lossy().to_string();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+fn build_output_path(input_canon: &Path, req: &CompressJobRequest) -> Result<PathBuf, String> {
+    let raw_stem = input_canon
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "video".into());
-    let dir = req
-        .output_dir
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| input.parent().map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("."));
+    // Strip leading '-' and path separators to prevent ffmpeg option injection
+    let stem = raw_stem
+        .trim_start_matches('-')
+        .replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+    let stem = if stem.is_empty() { "video" } else { &stem };
+
+    let dir = if let Some(out_dir) = req.output_dir.as_deref().filter(|s| !s.trim().is_empty()) {
+        let d = PathBuf::from(out_dir);
+        if !d.is_dir() {
+            std::fs::create_dir_all(&d).map_err(|e| format!("Папка вывода недоступна: {e}"))?;
+        }
+        std::fs::canonicalize(&d).map_err(|e| format!("Папка вывода недоступна: {e}"))?
+    } else {
+        input_canon
+            .parent()
+            .map(PathBuf::from)
+            .ok_or("Не удалось определить папку вывода")?
+    };
 
     let ext = match req.container.as_str() {
         "mkv" => "mkv",
@@ -106,24 +162,29 @@ fn build_output_path(req: &CompressJobRequest) -> PathBuf {
         _ => "mp4",
     };
 
-    let base_name = format!("{stem}_velox.{ext}");
-    let mut candidate = dir.join(&base_name);
+    let mut candidate = dir.join(format!("{stem}_velox.{ext}"));
     let mut idx = 2u32;
-    while candidate.exists() {
+    while candidate.symlink_metadata().is_ok() {
         candidate = dir.join(format!("{stem}_velox_{idx}.{ext}"));
         idx += 1;
     }
-    candidate
+    Ok(candidate)
 }
 
 fn build_video_filter(req: &CompressJobRequest) -> Option<String> {
     let mut filters: Vec<String> = Vec::new();
-    match req.resolution.as_str() {
-        "2160" => filters.push("scale=-2:'min(2160,ih)'".into()),
-        "1440" => filters.push("scale=-2:'min(1440,ih)'".into()),
-        "1080" => filters.push("scale=-2:'min(1080,ih)'".into()),
-        "720" => filters.push("scale=-2:'min(720,ih)'".into()),
-        _ => {}
+    // Scale by short side so vertical 1080x1920 phone videos aren't shrunk to 608x1080
+    let target_h: Option<&str> = match req.resolution.as_str() {
+        "2160" => Some("2160"),
+        "1440" => Some("1440"),
+        "1080" => Some("1080"),
+        "720" => Some("720"),
+        _ => None,
+    };
+    if let Some(h) = target_h {
+        filters.push(format!(
+            "scale='if(gte(iw,ih),-2,min({h},iw))':'if(gte(iw,ih),min({h},ih),-2)'"
+        ));
     }
     match req.fps.as_str() {
         "60" => filters.push("fps=60".into()),
@@ -141,6 +202,39 @@ fn is_hw_encoder(encoder: &str) -> bool {
     encoder.ends_with("_amf") || encoder.ends_with("_nvenc") || encoder.ends_with("_qsv")
 }
 
+fn hwaccel_decode_args(encoder: &str, allow_zero_copy: bool) -> Vec<String> {
+    if !is_hw_encoder(encoder) {
+        return vec![];
+    }
+    if allow_zero_copy {
+        if encoder.ends_with("_amf") {
+            return vec![
+                "-hwaccel".into(),
+                "d3d11va".into(),
+                "-hwaccel_output_format".into(),
+                "d3d11".into(),
+            ];
+        }
+        if encoder.ends_with("_nvenc") {
+            return vec![
+                "-hwaccel".into(),
+                "cuda".into(),
+                "-hwaccel_output_format".into(),
+                "cuda".into(),
+            ];
+        }
+        if encoder.ends_with("_qsv") {
+            return vec![
+                "-hwaccel".into(),
+                "qsv".into(),
+                "-hwaccel_output_format".into(),
+                "qsv".into(),
+            ];
+        }
+    }
+    vec!["-hwaccel".into(), "auto".into()]
+}
+
 fn push_encoder_quality_args(args: &mut Vec<String>, encoder: &str, q: u32, speed: &str) {
     let cpu_threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -150,8 +244,20 @@ fn push_encoder_quality_args(args: &mut Vec<String>, encoder: &str, q: u32, spee
         "libsvtav1" => {
             let preset = match speed {
                 "fast" => "9",
-                "max_compression" => if cpu_threads >= 12 { "5" } else { "6" },
-                _ => if cpu_threads >= 12 { "6" } else { "8" },
+                "max_compression" => {
+                    if cpu_threads >= 12 {
+                        "5"
+                    } else {
+                        "6"
+                    }
+                }
+                _ => {
+                    if cpu_threads >= 12 {
+                        "6"
+                    } else {
+                        "8"
+                    }
+                }
             };
             args.extend([
                 "-crf".into(),
@@ -167,7 +273,13 @@ fn push_encoder_quality_args(args: &mut Vec<String>, encoder: &str, q: u32, spee
         "libx265" => {
             let preset = match speed {
                 "fast" => "veryfast",
-                "max_compression" => if cpu_threads >= 12 { "medium" } else { "fast" },
+                "max_compression" => {
+                    if cpu_threads >= 12 {
+                        "medium"
+                    } else {
+                        "fast"
+                    }
+                }
                 _ => "fast",
             };
             args.extend([
@@ -220,7 +332,7 @@ fn push_encoder_quality_args(args: &mut Vec<String>, encoder: &str, q: u32, spee
                 "max_compression" => "quality",
                 _ => "balanced",
             };
-            let qp = q.clamp(14, 48);
+            let qp = q.clamp(16, 48);
             args.extend([
                 "-rc".into(),
                 "cqp".into(),
@@ -231,7 +343,9 @@ fn push_encoder_quality_args(args: &mut Vec<String>, encoder: &str, q: u32, spee
                 "-quality".into(),
                 qual.into(),
             ]);
-            if encoder == "hevc_amf" {
+            if encoder == "h264_amf" {
+                args.extend(["-qp_b".into(), qp.to_string()]);
+            } else {
                 args.extend(["-tag:v".into(), "hvc1".into()]);
             }
         }
@@ -245,7 +359,7 @@ fn push_encoder_quality_args(args: &mut Vec<String>, encoder: &str, q: u32, spee
                 "-rc".into(),
                 "vbr".into(),
                 "-cq".into(),
-                q.clamp(14, 48).to_string(),
+                q.clamp(16, 48).to_string(),
                 "-b:v".into(),
                 "0".into(),
                 "-preset".into(),
@@ -265,7 +379,7 @@ fn push_encoder_quality_args(args: &mut Vec<String>, encoder: &str, q: u32, spee
             };
             args.extend([
                 "-global_quality".into(),
-                q.clamp(14, 48).to_string(),
+                q.clamp(16, 48).to_string(),
                 "-preset".into(),
                 preset.into(),
             ]);
@@ -285,7 +399,14 @@ fn push_encoder_bitrate_args(args: &mut Vec<String>, encoder: &str, video_kbps: 
     let maxr = format!("{}k", (video_kbps as f64 * 1.35) as u64);
     let bufs = format!("{}k", video_kbps * 2);
     if encoder.ends_with("_amf") {
-        args.extend(["-rc".into(), "vbr_peak".into()]);
+        let qual = if speed == "fast" { "speed" } else { "balanced" };
+        args.extend(["-rc".into(), "vbr_peak".into(), "-quality".into(), qual.into()]);
+    } else if encoder.ends_with("_nvenc") {
+        let preset = if speed == "fast" { "p3" } else { "p5" };
+        args.extend(["-rc".into(), "vbr".into(), "-preset".into(), preset.into()]);
+    } else if encoder.ends_with("_qsv") {
+        let preset = if speed == "fast" { "veryfast" } else { "medium" };
+        args.extend(["-preset".into(), preset.into()]);
     }
     args.extend([
         "-b:v".into(),
@@ -354,27 +475,37 @@ fn push_audio_args(args: &mut Vec<String>, audio_mode: &str, container: &str) {
     }
 }
 
-fn audio_kbps_estimate(audio_mode: &str) -> f64 {
-    match audio_mode {
+fn audio_kbps_estimate(req: &CompressJobRequest) -> f64 {
+    match req.audio_mode.as_str() {
         "none" => 0.0,
         "opus_128" | "aac_128" => 128.0,
-        "aac_192" => 192.0,
-        "copy" => 192.0,
+        "aac_192" => {
+            if req.container == "webm" {
+                160.0
+            } else {
+                192.0
+            }
+        }
+        "copy" => {
+            if req.container == "webm" {
+                128.0
+            } else {
+                req.audio_bitrate_kbps as f64
+            }
+        }
         _ => 128.0,
     }
 }
 
-struct TempDirGuard(PathBuf);
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Fast 3-step binary search CRF/QP on 1-2 short 1.5s samples using libvmaf (n_subsample=8)
+/// Frame-exact 3-step VMAF auto-tuning with Size Guard:
+/// 1. Extracts 1-2 lossless reference clips (ref_i.y4m) ONCE so sample & reference share identical frames.
+/// 2. Encodes each candidate Q from ref_i.y4m and compares 1-to-1 via settb=AVTB,setpts=N/FRAME_RATE/TB.
+/// 3. Never lowers Q below a point where sample bitrate exceeds 85% of source bitrate (prevents file bloat).
 async fn tune_vmaf_crf(
     app: &tauri::AppHandle,
     ffmpeg: &Path,
+    input_clean: &str,
+    input_size_bytes: u64,
     req: &CompressJobRequest,
     eff_start: f64,
     eff_dur: f64,
@@ -393,10 +524,83 @@ async fn tune_vmaf_crf(
 
     let vf = build_video_filter(req);
 
-    // Narrow search range around realistic target VMAF for 3x faster convergence
-    let mut low: i32 = if req.target_vmaf >= 94.0 { 16 } else { 20 };
-    let mut high: i32 = if req.encoder.contains("av1") { 44 } else { 38 };
-    let mut best_crf: u32 = req.quality_crf;
+    // Step 0: Extract frame-exact reference clips once
+    let mut ref_clips: Vec<PathBuf> = Vec::new();
+    for (si, &off) in offsets.iter().enumerate() {
+        if state.cancelled.load(Ordering::SeqCst) {
+            return Err("Отменено пользователем".into());
+        }
+        let ref_path = tmp_dir.join(format!("ref_{si}.y4m"));
+        let mut r_args: Vec<String> = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-y".into(),
+            "-ss".into(),
+            format!("{off:.2}"),
+            "-t".into(),
+            format!("{sample_len:.2}"),
+            "-i".into(),
+            input_clean.into(),
+            "-map".into(),
+            "0:v:0".into(),
+            "-an".into(),
+            "-sn".into(),
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+        ];
+        if let Some(ref f) = vf {
+            r_args.extend(["-vf".into(), f.clone()]);
+        }
+        r_args.push(ref_path.to_string_lossy().to_string());
+
+        let mut rcmd = Command::new(ffmpeg);
+        hide_window(&mut rcmd);
+        rcmd.kill_on_drop(true)
+            .args(&r_args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut rchild = match rcmd.spawn() {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        {
+            let mut g = state.active_pid.lock().await;
+            *g = rchild.id();
+        }
+        if state.cancelled.load(Ordering::SeqCst) {
+            let _ = rchild.kill().await;
+            return Err("Отменено пользователем".into());
+        }
+        let ok = rchild.wait().await.map(|s| s.success()).unwrap_or(false);
+        {
+            let mut g = state.active_pid.lock().await;
+            *g = None;
+        }
+        if ok && ref_path.is_file() {
+            ref_clips.push(ref_path);
+        }
+    }
+
+    if ref_clips.is_empty() {
+        return Ok((req.quality_crf, 0.0));
+    }
+
+    // Proportional source budget per sample for Size Guard (max 85% of source bytes)
+    let src_bytes_per_sec = if req.duration_sec > 0.5 {
+        input_size_bytes as f64 / req.duration_sec
+    } else {
+        0.0
+    };
+    let max_sample_bytes = if src_bytes_per_sec > 0.0 {
+        (src_bytes_per_sec * sample_len * 0.85) as u64
+    } else {
+        u64::MAX
+    };
+
+    let mut low: i32 = 22;
+    let mut high: i32 = if req.encoder.contains("av1") { 44 } else { 40 };
+    let mut best_crf: u32 = req.quality_crf.max(24);
     let mut best_vmaf: f64 = 0.0;
     let mut met_target = false;
 
@@ -415,10 +619,7 @@ async fn tune_vmaf_crf(
             ProgressEvent {
                 id: req.id.clone(),
                 stage: "vmaf_tuning".into(),
-                detail: format!(
-                    "VMAF ({iter}/{max_iters}): Q={mid} (цель {:.0})",
-                    req.target_vmaf
-                ),
+                detail: format!("VMAF ({iter}/{max_iters}): Q={mid} (цель {:.0})", req.target_vmaf),
                 percent: (iter as f64 / (max_iters as f64 + 1.0)) * 12.0,
                 speed: String::new(),
                 eta_sec: 0.0,
@@ -429,7 +630,9 @@ async fn tune_vmaf_crf(
         );
 
         let mut scores = Vec::new();
-        for (si, &off) in offsets.iter().enumerate() {
+        let mut total_sample_bytes: u64 = 0;
+
+        for (si, ref_path) in ref_clips.iter().enumerate() {
             if state.cancelled.load(Ordering::SeqCst) {
                 return Err("Отменено пользователем".into());
             }
@@ -439,26 +642,19 @@ async fn tune_vmaf_crf(
                 "-loglevel".into(),
                 "error".into(),
                 "-y".into(),
-                "-ss".into(),
-                format!("{off:.2}"),
-                "-t".into(),
-                format!("{sample_len:.2}"),
                 "-i".into(),
-                req.input_path.clone(),
-                "-map".into(),
-                "0:v:0".into(),
+                ref_path.to_string_lossy().to_string(),
                 "-an".into(),
-                "-sn".into(),
             ];
-            if let Some(ref f) = vf {
-                enc_args.extend(["-vf".into(), f.clone()]);
-            }
             push_encoder_quality_args(&mut enc_args, &req.encoder, mid, &req.speed_preset);
             enc_args.push(sample_out.to_string_lossy().to_string());
 
             let mut ecmd = Command::new(ffmpeg);
             hide_window(&mut ecmd);
-            ecmd.args(&enc_args).stdout(Stdio::null()).stderr(Stdio::null());
+            ecmd.kill_on_drop(true)
+                .args(&enc_args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
             let mut child = match ecmd.spawn() {
                 Ok(c) => c,
                 Err(_) => continue,
@@ -466,6 +662,10 @@ async fn tune_vmaf_crf(
             {
                 let mut g = state.active_pid.lock().await;
                 *g = child.id();
+            }
+            if state.cancelled.load(Ordering::SeqCst) {
+                let _ = child.kill().await;
+                return Err("Отменено пользователем".into());
             }
             let ok = child.wait().await.map(|s| s.success()).unwrap_or(false);
             {
@@ -479,39 +679,38 @@ async fn tune_vmaf_crf(
                 continue;
             }
 
-            let filter_complex = if let Some(ref f) = vf {
-                format!(
-                    "[1:v]{f},setpts=PTS-STARTPTS[ref];[0:v]setpts=PTS-STARTPTS[dist];[dist][ref]libvmaf=n_subsample=8:n_threads=0"
-                )
-            } else {
-                "[0:v]setpts=PTS-STARTPTS[dist];[1:v]setpts=PTS-STARTPTS[ref];[dist][ref]libvmaf=n_subsample=8:n_threads=0".into()
-            };
+            total_sample_bytes += std::fs::metadata(&sample_out).map(|m| m.len()).unwrap_or(0);
+
+            // Exact 1-to-1 frame-index aligned VMAF comparison (zero PTS/seek drift!)
+            let filter_complex =
+                "[0:v]settb=AVTB,setpts=N/FRAME_RATE/TB,format=yuv420p[dist];[1:v]settb=AVTB,setpts=N/FRAME_RATE/TB,format=yuv420p[ref];[dist][ref]libvmaf=n_subsample=4:n_threads=0:shortest=1";
 
             let mut vcmd = Command::new(ffmpeg);
             hide_window(&mut vcmd);
-            vcmd.args([
-                "-hide_banner",
-                "-i",
-                &sample_out.to_string_lossy(),
-                "-ss",
-                &format!("{off:.2}"),
-                "-t",
-                &format!("{sample_len:.2}"),
-                "-i",
-                &req.input_path,
-                "-lavfi",
-                &filter_complex,
-                "-f",
-                "null",
-                "-",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            vcmd.kill_on_drop(true)
+                .args([
+                    "-hide_banner",
+                    "-i",
+                    &sample_out.to_string_lossy(),
+                    "-i",
+                    &ref_path.to_string_lossy(),
+                    "-lavfi",
+                    filter_complex,
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
 
-            if let Ok(vchild) = vcmd.spawn() {
+            if let Ok(mut vchild) = vcmd.spawn() {
                 {
                     let mut g = state.active_pid.lock().await;
                     *g = vchild.id();
+                }
+                if state.cancelled.load(Ordering::SeqCst) {
+                    let _ = vchild.kill().await;
+                    return Err("Отменено пользователем".into());
                 }
                 let vout = vchild.wait_with_output().await;
                 {
@@ -538,7 +737,15 @@ async fn tune_vmaf_crf(
         }
 
         let avg_vmaf = scores.iter().sum::<f64>() / scores.len() as f64;
-        if avg_vmaf >= req.target_vmaf {
+        let avg_sample_bytes = total_sample_bytes / ref_clips.len().max(1) as u64;
+        let bloated = avg_sample_bytes > max_sample_bytes;
+
+        if bloated {
+            // Size Guard: never allow Q that bloats output larger than source!
+            best_crf = (mid + 2).min(high as u32);
+            best_vmaf = avg_vmaf;
+            low = mid as i32 + 1;
+        } else if avg_vmaf >= req.target_vmaf {
             met_target = true;
             best_crf = mid;
             best_vmaf = avg_vmaf;
@@ -575,6 +782,7 @@ fn parse_vmaf_score(stderr: &str) -> Option<f64> {
 async fn run_ffmpeg_encode_pass(
     app: &tauri::AppHandle,
     ffmpeg: &Path,
+    input_clean: &str,
     req: &CompressJobRequest,
     output_path: &Path,
     eff_start: f64,
@@ -582,29 +790,28 @@ async fn run_ffmpeg_encode_pass(
     eff_dur: f64,
     chosen_crf: Option<u32>,
     measured_vmaf: Option<f64>,
-    use_hwaccel_decode: bool,
+    hw_mode: u8, // 2 = zero-copy GPU, 1 = auto hw decode, 0 = CPU decode
     state: &EngineState,
 ) -> Result<(bool, String, String), String> {
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
         "error".into(),
-        "-y".into(),
+        "-n".into(), // never overwrite existing files / symlinks
     ];
 
-    if use_hwaccel_decode {
-        args.extend(["-hwaccel".into(), "auto".into()]);
+    if hw_mode >= 1 {
+        args.extend(hwaccel_decode_args(&req.encoder, hw_mode == 2));
     }
 
     if eff_start > 0.05 {
         args.extend(["-ss".into(), format!("{eff_start:.3}")]);
     }
-    args.extend(["-i".into(), req.input_path.clone()]);
-    if req.trim_end.is_some() && eff_end < req.duration_sec - 0.05 {
+    args.extend(["-i".into(), input_clean.into()]);
+    if req.trim_end.is_some() && (req.duration_sec <= 0.0 || eff_end < req.duration_sec - 0.05) {
         args.extend(["-t".into(), format!("{eff_dur:.3}")]);
     }
 
-    // Explicit stream mapping avoids crashes on iPhone/camera tmcd/data streams
     args.extend(["-map".into(), "0:v:0".into()]);
     if req.audio_mode != "none" {
         args.extend(["-map".into(), "0:a:0?".into()]);
@@ -614,9 +821,17 @@ async fn run_ffmpeg_encode_pass(
         args.extend(["-vf".into(), vf]);
     }
 
+    // Preserve VFR timing when FPS is original (avoids MP4 1000fps frame duplication on phone/OBS videos)
+    if req.fps == "orig" {
+        args.extend(["-fps_mode".into(), "passthrough".into()]);
+    }
+    if eff_start > 0.05 && req.audio_mode == "copy" {
+        args.extend(["-avoid_negative_ts".into(), "make_zero".into()]);
+    }
+
     if req.mode == "target_size" {
-        let total_kbps = (req.target_size_mb * 8192.0 * 0.96) / eff_dur;
-        let audio_k = audio_kbps_estimate(&req.audio_mode);
+        let total_kbps = (req.target_size_mb * 8388.6 * 0.95) / eff_dur;
+        let audio_k = audio_kbps_estimate(req);
         let video_kbps = (total_kbps - audio_k).max(150.0) as u64;
         push_encoder_bitrate_args(&mut args, &req.encoder, video_kbps, &req.speed_preset);
     } else {
@@ -640,12 +855,13 @@ async fn run_ffmpeg_encode_pass(
         "-progress".into(),
         "pipe:1".into(),
         "-nostats".into(),
-        output_path.to_string_lossy().to_string(),
+        strip_win_verbatim(output_path),
     ]);
 
     let mut cmd = Command::new(ffmpeg);
     hide_window(&mut cmd);
-    cmd.args(&args)
+    cmd.kill_on_drop(true)
+        .args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -656,22 +872,25 @@ async fn run_ffmpeg_encode_pass(
         let mut guard = state.active_pid.lock().await;
         *guard = child.id();
     }
+    if state.cancelled.load(Ordering::SeqCst) {
+        let _ = child.kill().await;
+        return Err("Отменено пользователем".into());
+    }
 
-    // Drain stderr concurrently to prevent 64KB pipe buffer deadlocks on large files (10-100+ GB)
+    // UTF-8 safe bounded line ring buffer prevents 64KB stderr pipe deadlock & panic on Cyrillic paths
     let stderr_pipe = child.stderr.take();
     let stderr_task = tokio::spawn(async move {
-        let mut buf = String::new();
+        let mut lines: VecDeque<String> = VecDeque::with_capacity(40);
         if let Some(pipe) = stderr_pipe {
             let mut r = BufReader::new(pipe).lines();
             while let Ok(Some(line)) = r.next_line().await {
-                if buf.len() > 8192 {
-                    buf.drain(..buf.len() - 4096);
+                if lines.len() >= 40 {
+                    lines.pop_front();
                 }
-                buf.push_str(&line);
-                buf.push('\n');
+                lines.push_back(line);
             }
         }
-        buf
+        lines.into_iter().collect::<Vec<_>>().join("\n")
     });
 
     let stdout = child.stdout.take().ok_or("No stdout")?;
@@ -685,6 +904,10 @@ async fn run_ffmpeg_encode_pass(
     let span_pct = 100.0 - base_pct;
 
     while let Ok(Some(line)) = reader.next_line().await {
+        if state.cancelled.load(Ordering::SeqCst) {
+            let _ = child.kill().await;
+            break;
+        }
         if let Some(val) = line.strip_prefix("out_time_us=") {
             if let Ok(us) = val.trim().parse::<f64>() {
                 cur_out_time_us = us.max(0.0);
@@ -746,12 +969,30 @@ pub async fn compress_video_impl(
     req: CompressJobRequest,
     state: &EngineState,
 ) -> Result<CompressResult, String> {
+    if !ALLOWED_ENCODERS.contains(&req.encoder.as_str()) {
+        return Err(format!("Неподдерживаемый кодировщик: {}", req.encoder));
+    }
+    if state
+        .busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("Сжатие уже выполняется".into());
+    }
+    let _busy_guard = BusyGuard(state.busy.clone());
     state.cancelled.store(false, Ordering::SeqCst);
-    let (ffmpeg, _) = resolve_binaries().ok_or("FFmpeg не найден")?;
 
-    let input_meta = std::fs::metadata(&req.input_path).map_err(|e| e.to_string())?;
+    let (ffmpeg, _) = resolve_binaries().ok_or("FFmpeg не найден")?;
+    let input_canon =
+        std::fs::canonicalize(&req.input_path).map_err(|_| "Исходный файл не найден".to_string())?;
+    if !input_canon.is_file() {
+        return Err("Исходный файл не найден".into());
+    }
+    let input_clean = strip_win_verbatim(&input_canon);
+
+    let input_meta = std::fs::metadata(&input_canon).map_err(|e| e.to_string())?;
     let input_size_bytes = input_meta.len();
-    let output_path = build_output_path(&req);
+    let output_path = build_output_path(&input_canon, &req)?;
 
     let eff_start = req.trim_start.unwrap_or(0.0).max(0.0);
     let eff_end = req
@@ -760,13 +1001,27 @@ pub async fn compress_video_impl(
         .unwrap_or(req.duration_sec);
     let eff_dur = (eff_end - eff_start).max(0.5);
 
+    if req.mode == "target_size" && req.duration_sec <= 0.0 && req.trim_end.is_none() {
+        return Err("Неизвестная длительность видео — режим точного размера недоступен".into());
+    }
+
     let started = std::time::Instant::now();
 
     let mut chosen_crf: Option<u32> = None;
     let mut measured_vmaf: Option<f64> = None;
 
     if req.mode == "vmaf" {
-        let (crf, vmaf) = tune_vmaf_crf(app, &ffmpeg, &req, eff_start, eff_dur, state).await?;
+        let (crf, vmaf) = tune_vmaf_crf(
+            app,
+            &ffmpeg,
+            &input_clean,
+            input_size_bytes,
+            &req,
+            eff_start,
+            eff_dur,
+            state,
+        )
+        .await?;
         chosen_crf = Some(crf);
         if vmaf > 0.0 {
             measured_vmaf = Some(vmaf);
@@ -779,11 +1034,20 @@ pub async fn compress_video_impl(
         return Err("Отменено пользователем".into());
     }
 
-    // Try with -hwaccel auto when using a hardware encoder; fallback cleanly to CPU decode if needed
-    let try_hw_dec = is_hw_encoder(&req.encoder);
+    // Zero-copy GPU decode+encode when no CPU filters and no rotation; fallback cleanly to CPU decode
+    let has_cpu_vf = build_video_filter(&req).is_some();
+    let initial_hw_mode: u8 = if !is_hw_encoder(&req.encoder) {
+        0
+    } else if !has_cpu_vf && req.rotation == 0 {
+        2
+    } else {
+        1
+    };
+
     let (mut ok, mut cur_speed, mut err_txt) = run_ffmpeg_encode_pass(
         app,
         &ffmpeg,
+        &input_clean,
         &req,
         &output_path,
         eff_start,
@@ -791,16 +1055,17 @@ pub async fn compress_video_impl(
         eff_dur,
         chosen_crf,
         measured_vmaf,
-        try_hw_dec,
+        initial_hw_mode,
         state,
     )
     .await?;
 
-    if !ok && try_hw_dec && !state.cancelled.load(Ordering::SeqCst) {
+    if !ok && initial_hw_mode > 0 && !state.cancelled.load(Ordering::SeqCst) {
         let _ = std::fs::remove_file(&output_path);
         let retry = run_ffmpeg_encode_pass(
             app,
             &ffmpeg,
+            &input_clean,
             &req,
             &output_path,
             eff_start,
@@ -808,7 +1073,7 @@ pub async fn compress_video_impl(
             eff_dur,
             chosen_crf,
             measured_vmaf,
-            false,
+            0,
             state,
         )
         .await?;
@@ -882,7 +1147,7 @@ pub async fn compress_video_impl(
 
     Ok(CompressResult {
         id: req.id,
-        output_path: output_path.to_string_lossy().to_string(),
+        output_path: strip_win_verbatim(&output_path),
         input_size_bytes,
         output_size_bytes,
         saved_percent,

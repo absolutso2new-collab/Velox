@@ -174,7 +174,6 @@ input:focus-visible {
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
   padding: 24px;
   overflow-y: auto;
   min-height: 0;
@@ -186,6 +185,8 @@ input:focus-visible {
 
 /* Screen 1: Hero Empty State (Clideo-style minimal focus) */
 .hero {
+  margin: auto 0;
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -250,6 +251,8 @@ input:focus-visible {
 
 /* Screen 2 / 3 / 4: Main Panel (780px centered, Clideo-style) */
 .compressor-panel {
+  margin: auto 0;
+  flex-shrink: 0;
   width: 100%;
   max-width: 780px;
   background: var(--bg-card);
@@ -389,6 +392,7 @@ input:focus-visible {
 
 .batch-tab {
   height: 28px;
+  max-width: 220px;
   padding: 0 12px;
   border-radius: 5px;
   background: var(--bg-card);
@@ -401,14 +405,29 @@ input:focus-visible {
   gap: 8px;
 }
 
+.batch-tab-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .batch-tab.active {
   border-color: var(--blue-border);
   color: var(--text-primary);
   background: var(--bg-active);
 }
 
+.batch-tab.running {
+  border-color: var(--blue-border);
+  color: var(--text-primary);
+}
+
 .batch-tab.done {
   color: var(--green);
+}
+
+.batch-tab.error {
+  color: var(--err-ink);
+  border-color: var(--err-border);
 }
 
 /* 3 Preset Cards (Basic / Strong / Super — Clideo-style!) */
@@ -721,6 +740,12 @@ input:focus-visible {
   color: var(--green-ink);
 }
 
+.done-saved.worse {
+  background: var(--err-bg);
+  color: var(--err-ink);
+  border: 1px solid var(--err-border);
+}
+
 .done-meta {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -749,6 +774,11 @@ input:focus-visible {
   border: 1px solid var(--err-border);
   color: var(--err-ink);
   font-size: 12.5px;
+  user-select: text;
+}
+
+input[type="number"] {
+  user-select: text;
 }
 
 /* Minimal System Status Bar */
