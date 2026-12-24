@@ -76,6 +76,17 @@ export default function App() {
   const [outputDir, setOutputDir] = useState<string>("");
 
   useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "o" && !isRunning) {
+        e.preventDefault();
+        pickVideos();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isRunning]);
+
+  useEffect(() => {
     invoke<SystemCapabilities>("detect_capabilities").then((c) => {
       setCaps(c);
       if (c.recommended_encoder) setEncoder(c.recommended_encoder);
@@ -282,7 +293,7 @@ export default function App() {
           <div className="brand">
             <VeloxMark />
             <span className="brand-name">Velox</span>
-            <span className="brand-ver">1.0.1</span>
+            <span className="brand-ver">1.0.2</span>
           </div>
 
           <button type="button" className="tool-btn" onClick={pickVideos} disabled={isRunning}>
@@ -365,21 +376,54 @@ export default function App() {
 
           <div className="queue-scroll">
             {queue.length === 0 ? (
-              <div className="empty-state" title={t.emptyTooltip}>
-                <Film size={20} strokeWidth={1.5} className="empty-icon" aria-hidden="true" />
-                <div className="empty-title">{t.emptyTitle}</div>
-                <div className="empty-formats">
-                  <span>mp4</span>
-                  <span>mkv</span>
-                  <span>mov</span>
-                  <span>avi</span>
-                  <span>webm</span>
-                  <span>ts</span>
+              <div className="empty-stage">
+                <div className="empty-frame" title={t.emptyTooltip}>
+                  <div className="empty-main">
+                    <div className="empty-icon-box">
+                      <Film size={18} strokeWidth={1.6} aria-hidden="true" />
+                    </div>
+                    <div className="empty-title">{t.emptyTitle}</div>
+                    <div className="empty-formats">
+                      <span>mp4</span>
+                      <span>mkv</span>
+                      <span>mov</span>
+                      <span>avi</span>
+                      <span>webm</span>
+                      <span>ts</span>
+                    </div>
+                    <div className="empty-actions">
+                      <button type="button" className="tool-btn" onClick={pickVideos}>
+                        <Plus size={13} aria-hidden="true" />
+                        {t.addVideos}
+                        <span className="kbd">Ctrl+O</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div className="pipeline-strip">
+                    <div className="pipe-cell">
+                      <span className="pipe-key">{t.pipeStream}</span>
+                      <span className="pipe-val">{t.pipeStreamVal}</span>
+                    </div>
+                    <div className="pipe-cell">
+                      <span className="pipe-key">{t.pipeEngine}</span>
+                      <span className="pipe-val">
+                        {activeEncoderInfo
+                          ? `${activeEncoderInfo.codec.toUpperCase()} ${activeEncoderInfo.vendor}`
+                          : "AV1"}
+                      </span>
+                    </div>
+                    <div className="pipe-cell">
+                      <span className="pipe-key">{t.pipeProfile}</span>
+                      <span className="pipe-val">
+                        {mode === "vmaf"
+                          ? `VMAF ${targetVmaf}`
+                          : mode === "quality"
+                            ? `CRF ${qualityCrf}`
+                            : `${targetSizeMb} MB`}
+                      </span>
+                    </div>
+                  </div>
                 </div>
-                <button type="button" className="tool-btn" onClick={pickVideos}>
-                  <Plus size={13} aria-hidden="true" />
-                  {t.addVideos}
-                </button>
               </div>
             ) : (
               queue.map((item) => (
@@ -611,14 +655,21 @@ export default function App() {
                       </button>
                     ))}
                   </div>
-                  <div className="field-block">
+                  <div className="fader-box">
                     <label className="field-head" htmlFor="vmaf-range" title={t.vmafTooltip}>
                       <span>{t.vmafTarget}</span>
                       <span className="val">{targetVmaf}</span>
                     </label>
-                    <div className="vmaf-scale-wrap">
+                    <div className="fader-track-wrap">
+                      <div className="fader-rail">
+                        <div
+                          className="fader-fill"
+                          style={{ transform: `scaleX(${(targetVmaf - 82) / 16})` }}
+                        />
+                      </div>
                       <input
                         id="vmaf-range"
+                        className="fader-input"
                         type="range"
                         min={82}
                         max={98}
@@ -626,17 +677,21 @@ export default function App() {
                         value={targetVmaf}
                         onChange={(e) => setTargetVmaf(Number(e.target.value))}
                       />
-                      <div className="vmaf-ticks" aria-hidden="true">
-                        {[82, 86, 90, 94, 98].map((tick) => (
+                    </div>
+                    <div className="vmaf-ruler" aria-hidden="true">
+                      {[82, 84, 86, 88, 90, 92, 94, 96, 98].map((tick) => {
+                        const isMajor = tick % 4 === 2;
+                        const isActive = Math.abs(targetVmaf - tick) <= 1;
+                        return (
                           <span
                             key={tick}
-                            className={`vmaf-tick ${Math.abs(targetVmaf - tick) <= 2 ? "active" : ""}`}
+                            className={`ruler-tick ${isMajor ? "major" : ""} ${isActive ? "active" : ""}`}
                           >
-                            <span className="vmaf-tick-mark" />
-                            <span>{tick}</span>
+                            <span className="ruler-bar" />
+                            {isMajor && <span>{tick}</span>}
                           </span>
-                        ))}
-                      </div>
+                        );
+                      })}
                     </div>
                     {caps && !caps.has_vmaf && <div className="hint-warn">{t.noVmafNote}</div>}
                   </div>
@@ -662,20 +717,29 @@ export default function App() {
                       </button>
                     ))}
                   </div>
-                  <div className="field-block">
+                  <div className="fader-box">
                     <label className="field-head" htmlFor="crf-range" title={t.crfTooltip}>
                       <span>{t.crfLabel}</span>
                       <span className="val">Q {qualityCrf}</span>
                     </label>
-                    <input
-                      id="crf-range"
-                      type="range"
-                      min={14}
-                      max={45}
-                      step={1}
-                      value={qualityCrf}
-                      onChange={(e) => setQualityCrf(Number(e.target.value))}
-                    />
+                    <div className="fader-track-wrap">
+                      <div className="fader-rail">
+                        <div
+                          className="fader-fill"
+                          style={{ transform: `scaleX(${(qualityCrf - 14) / 31})` }}
+                        />
+                      </div>
+                      <input
+                        id="crf-range"
+                        className="fader-input"
+                        type="range"
+                        min={14}
+                        max={45}
+                        step={1}
+                        value={qualityCrf}
+                        onChange={(e) => setQualityCrf(Number(e.target.value))}
+                      />
+                    </div>
                   </div>
                 </>
               )}
@@ -713,9 +777,16 @@ export default function App() {
 
             {/* Section 2: Encoder & Preset */}
             <div className="insp-section">
-              <label className="insp-title" htmlFor="encoder-select">
-                {t.secEncoder}
-              </label>
+              <div className="insp-head">
+                <label className="insp-title" htmlFor="encoder-select">
+                  {t.secEncoder}
+                </label>
+                {activeEncoderInfo && (
+                  <span className="hw-tag">
+                    {activeEncoderInfo.hw ? "GPU" : "CPU"}
+                  </span>
+                )}
+              </div>
               <select
                 id="encoder-select"
                 className="mono"
@@ -833,6 +904,19 @@ export default function App() {
           </div>
 
           <div className="inspector-footer">
+            <div className="summary-line">
+              <span>
+                {activeEncoderInfo ? activeEncoderInfo.codec.toUpperCase() : "AV1"}{" "}
+                {mode === "vmaf"
+                  ? `VMAF ${targetVmaf}`
+                  : mode === "quality"
+                    ? `CRF ${qualityCrf}`
+                    : `${targetSizeMb}MB`}
+              </span>
+              <span>
+                {container.toUpperCase()} / {audioMode === "none" ? "NO AUDIO" : audioMode.replace("_", " ").toUpperCase()}
+              </span>
+            </div>
             {totalSavedBytes > 0 && (
               <div className="saved-row">
                 <span>{t.savedTotal}</span>
