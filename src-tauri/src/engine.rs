@@ -225,12 +225,8 @@ fn hwaccel_decode_args(encoder: &str, allow_zero_copy: bool) -> Vec<String> {
             ];
         }
         if encoder.ends_with("_qsv") {
-            return vec![
-                "-hwaccel".into(),
-                "qsv".into(),
-                "-hwaccel_output_format".into(),
-                "qsv".into(),
-            ];
+            // d3d11va decode is far more reliable across Intel UHD / Iris Xe / Arc Windows drivers than raw qsv output_format
+            return vec!["-hwaccel".into(), "d3d11va".into()];
         }
     }
     vec!["-hwaccel".into(), "auto".into()]
@@ -312,11 +308,12 @@ fn push_encoder_quality_args(args: &mut Vec<String>, encoder: &str, q: u32, spee
         "av1_amf" => {
             let qual = match speed {
                 "fast" => "speed",
-                "max_compression" => "quality",
                 _ => "balanced",
             };
             let amf_qp = ((q as f64 - 14.0) * 3.8 + 56.0).clamp(40.0, 210.0) as u32;
             args.extend([
+                "-usage".into(),
+                "transcoding".into(),
                 "-rc".into(),
                 "cqp".into(),
                 "-qp_i".into(),
@@ -330,11 +327,12 @@ fn push_encoder_quality_args(args: &mut Vec<String>, encoder: &str, q: u32, spee
         "hevc_amf" | "h264_amf" => {
             let qual = match speed {
                 "fast" => "speed",
-                "max_compression" => "quality",
                 _ => "balanced",
             };
             let qp = q.clamp(16, 48);
             args.extend([
+                "-usage".into(),
+                "transcoding".into(),
                 "-rc".into(),
                 "cqp".into(),
                 "-qp_i".into(),
@@ -351,10 +349,11 @@ fn push_encoder_quality_args(args: &mut Vec<String>, encoder: &str, q: u32, spee
             }
         }
         "av1_nvenc" | "hevc_nvenc" | "h264_nvenc" => {
+            // p4 is the speed/quality sweet spot across GTX 10/16 & RTX 20/30/40/50
             let preset = match speed {
-                "fast" => "p3",
-                "max_compression" => "p6",
-                _ => "p5",
+                "fast" => "p2",
+                "max_compression" => "p5",
+                _ => "p4",
             };
             args.extend([
                 "-rc".into(),
@@ -365,8 +364,6 @@ fn push_encoder_quality_args(args: &mut Vec<String>, encoder: &str, q: u32, spee
                 "0".into(),
                 "-preset".into(),
                 preset.into(),
-                "-spatial-aq".into(),
-                "1".into(),
             ]);
             if encoder == "hevc_nvenc" {
                 args.extend(["-tag:v".into(), "hvc1".into()]);
@@ -375,8 +372,8 @@ fn push_encoder_quality_args(args: &mut Vec<String>, encoder: &str, q: u32, spee
         "av1_qsv" | "hevc_qsv" | "h264_qsv" => {
             let preset = match speed {
                 "fast" => "veryfast",
-                "max_compression" => "slow",
-                _ => "medium",
+                "max_compression" => "medium",
+                _ => "faster",
             };
             args.extend([
                 "-global_quality".into(),
@@ -516,7 +513,7 @@ async fn tune_vmaf_crf(
     std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
     let _guard = TempDirGuard(tmp_dir.clone());
 
-    let sample_len = eff_dur.min(1.5).max(0.7);
+    let sample_len = eff_dur.min(1.0).max(0.6);
     let offsets: Vec<f64> = if eff_dur >= 12.0 {
         vec![eff_start + eff_dur * 0.30, eff_start + eff_dur * 0.70]
     } else {
@@ -525,13 +522,13 @@ async fn tune_vmaf_crf(
 
     let vf = build_video_filter(req);
 
-    // Step 0: Extract frame-exact reference clips once
+    // Step 0: Extract compact lossless reference clips once (x264 crf=0 ultrafast saves ~5x SSD writes vs raw y4m)
     let mut ref_clips: Vec<PathBuf> = Vec::new();
     for (si, &off) in offsets.iter().enumerate() {
         if state.cancelled.load(Ordering::SeqCst) {
             return Err("Отменено пользователем".into());
         }
-        let ref_path = tmp_dir.join(format!("ref_{si}.y4m"));
+        let ref_path = tmp_dir.join(format!("ref_{si}.mkv"));
         let mut r_args: Vec<String> = vec![
             "-hide_banner".into(),
             "-loglevel".into(),
@@ -547,6 +544,12 @@ async fn tune_vmaf_crf(
             "0:v:0".into(),
             "-an".into(),
             "-sn".into(),
+            "-c:v".into(),
+            "libx264".into(),
+            "-crf".into(),
+            "0".into(),
+            "-preset".into(),
+            "ultrafast".into(),
             "-pix_fmt".into(),
             "yuv420p".into(),
         ];
@@ -605,6 +608,14 @@ async fn tune_vmaf_crf(
     let mut best_vmaf: f64 = 0.0;
     let mut met_target = false;
 
+    let smart_first: i32 = if req.target_vmaf >= 94.0 {
+        25
+    } else if req.target_vmaf >= 91.0 {
+        29
+    } else {
+        33
+    };
+
     let max_iters = 3;
     for iter in 1..=max_iters {
         if state.cancelled.load(Ordering::SeqCst) {
@@ -613,7 +624,11 @@ async fn tune_vmaf_crf(
         if low > high {
             break;
         }
-        let mid = ((low + high) / 2) as u32;
+        let mid = if iter == 1 {
+            smart_first.clamp(low, high) as u32
+        } else {
+            ((low + high) / 2) as u32
+        };
 
         let _ = app.emit(
             "velox-progress",
