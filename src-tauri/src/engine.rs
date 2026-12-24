@@ -1,4 +1,4 @@
-use crate::ffmpeg::{hide_window, resolve_binaries};
+use crate::ffmpeg::{default_compressed_dir, hide_window, resolve_binaries};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -150,10 +150,11 @@ fn build_output_path(input_canon: &Path, req: &CompressJobRequest) -> Result<Pat
         }
         std::fs::canonicalize(&d).map_err(|e| format!("Папка вывода недоступна: {e}"))?
     } else {
-        input_canon
-            .parent()
-            .map(PathBuf::from)
-            .ok_or("Не удалось определить папку вывода")?
+        let d = default_compressed_dir();
+        if !d.is_dir() {
+            std::fs::create_dir_all(&d).map_err(|e| format!("Папка вывода недоступна: {e}"))?;
+        }
+        std::fs::canonicalize(&d).map_err(|e| format!("Папка вывода недоступна: {e}"))?
     };
 
     let ext = match req.container.as_str() {

@@ -39,6 +39,7 @@ pub struct SystemCapabilities {
     pub recommended_encoder: String,
     pub recommended_tier: String, // "basic" | "strong" | "super"
     pub recommended_audio: String,
+    pub default_output_dir: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,6 +58,20 @@ pub struct VideoInfo {
     pub rotation: i32,
     pub is_hdr: bool,
     pub thumbnail_data_url: Option<String>,
+}
+
+pub fn default_compressed_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let videos = PathBuf::from(&profile).join("Videos");
+            if videos.is_dir() {
+                return videos.join("Compressed Videos");
+            }
+            return PathBuf::from(profile).join("Compressed Videos");
+        }
+    }
+    PathBuf::from("Compressed Videos")
 }
 
 pub fn local_ffmpeg_dir() -> Result<PathBuf, String> {
@@ -181,6 +196,8 @@ pub async fn detect_capabilities_impl() -> SystemCapabilities {
         .map(|n| n.get())
         .unwrap_or(4);
 
+    let default_output_dir = default_compressed_dir().to_string_lossy().to_string();
+
     let Some((ffmpeg, ffprobe)) = resolve_binaries() else {
         return SystemCapabilities {
             ffmpeg_found: false,
@@ -193,6 +210,7 @@ pub async fn detect_capabilities_impl() -> SystemCapabilities {
             recommended_encoder: "libsvtav1".into(),
             recommended_tier: "super".into(),
             recommended_audio: "copy".into(),
+            default_output_dir,
         };
     };
 
@@ -335,6 +353,7 @@ pub async fn detect_capabilities_impl() -> SystemCapabilities {
         recommended_encoder,
         recommended_tier,
         recommended_audio,
+        default_output_dir,
     }
 }
 

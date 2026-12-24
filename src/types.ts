@@ -17,6 +17,18 @@ export interface SystemCapabilities {
   recommended_encoder: string;
   recommended_tier: string;
   recommended_audio: string;
+  default_output_dir: string;
+}
+
+export interface RecentItem {
+  id: string;
+  fileName: string;
+  outputPath: string;
+  inputBytes: number;
+  outputBytes: number;
+  savedPercent: number;
+  vmaf?: number | null;
+  createdAt: number;
 }
 
 export interface VideoInfo {

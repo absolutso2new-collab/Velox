@@ -17,9 +17,31 @@ import {
   Lang,
   ProgressEvent,
   QueueItem,
+  RecentItem,
   SystemCapabilities,
   VideoInfo,
 } from "./types";
+
+const RECENT_STORAGE_KEY = "velox_recent_v1";
+
+function loadRecent(): RecentItem[] {
+  try {
+    const raw = localStorage.getItem(RECENT_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.slice(0, 30) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveRecent(items: RecentItem[]) {
+  try {
+    localStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(items.slice(0, 30)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 const VIDEO_EXTS = [
   "mp4",
@@ -88,6 +110,7 @@ export default function App() {
   const [probeError, setProbeError] = useState<string>("");
 
   const [queue, setQueue] = useState<QueueItem[]>([]);
+  const [recent, setRecent] = useState<RecentItem[]>(() => loadRecent());
   const [activeId, setActiveId] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
@@ -142,6 +165,7 @@ export default function App() {
           recommended_encoder: "libx264",
           recommended_tier: "basic",
           recommended_audio: "copy",
+          default_output_dir: "",
         });
       });
     return () => {
@@ -347,6 +371,26 @@ export default function App() {
           setQueue((prev) =>
             prev.map((x) => (x.id === item.id ? { ...x, status: "done", result: res } : x))
           );
+          setRecent((prev) => {
+            const outName =
+              res.output_path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || item.info.file_name;
+            const entry: RecentItem = {
+              id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              fileName: outName,
+              outputPath: res.output_path,
+              inputBytes: res.input_size_bytes,
+              outputBytes: res.output_size_bytes,
+              savedPercent: res.saved_percent,
+              vmaf: res.measured_vmaf,
+              createdAt: Date.now(),
+            };
+            const next = [entry, ...prev.filter((r) => r.outputPath !== res.output_path)].slice(
+              0,
+              30
+            );
+            saveRecent(next);
+            return next;
+          });
         } catch (err) {
           const msg = String(err);
           const isCancel = cancelRef.current || msg.includes("Отменено");
@@ -454,7 +498,7 @@ export default function App() {
             className="ghost-btn"
             disabled={isRunning}
             onClick={pickOutputFolder}
-            title={outputDir || t.sameFolder}
+            title={outputDir || caps?.default_output_dir || t.sameFolder}
           >
             <FolderOpen size={14} aria-hidden="true" />
             {folderLabel(outputDir, t.sameFolder)}
@@ -510,6 +554,76 @@ export default function App() {
               <span>webm</span>
               <span>100+ GB</span>
             </div>
+
+            {recent.length > 0 && (
+              <div className="recent-panel">
+                <div className="recent-head">
+                  <span>
+                    {t.recentTitle} ({recent.length})
+                  </span>
+                  <button
+                    type="button"
+                    className="recent-clear"
+                    onClick={() => {
+                      setRecent([]);
+                      saveRecent([]);
+                    }}
+                  >
+                    {t.clearRecent}
+                  </button>
+                </div>
+                <div className="recent-list">
+                  {recent.map((r) => (
+                    <div className="recent-row" key={r.id}>
+                      <div className="recent-info">
+                        <span className="recent-name" title={r.outputPath}>
+                          {r.fileName}
+                        </span>
+                        <span className="recent-meta">
+                          <span>
+                            {formatBytes(r.inputBytes)} → {formatBytes(r.outputBytes)}
+                          </span>
+                          <span className={`recent-pct ${r.savedPercent < 0 ? "worse" : ""}`}>
+                            {r.savedPercent >= 0
+                              ? `-${r.savedPercent}%`
+                              : `+${Math.abs(r.savedPercent)}%`}
+                          </span>
+                          {r.vmaf != null && r.vmaf > 0 && <span>VMAF {r.vmaf.toFixed(1)}</span>}
+                        </span>
+                      </div>
+                      <div className="recent-actions">
+                        <button
+                          type="button"
+                          className="recent-icon-btn"
+                          aria-label={t.openVideo}
+                          title={t.openVideo}
+                          onClick={() =>
+                            invoke("open_video_file", { path: r.outputPath }).catch((e) =>
+                              setProbeError(String(e))
+                            )
+                          }
+                        >
+                          <Play size={13} aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          className="recent-icon-btn"
+                          aria-label={t.showFolder}
+                          title={t.showFolder}
+                          onClick={() =>
+                            invoke("reveal_in_folder", { path: r.outputPath }).catch((e) =>
+                              setProbeError(String(e))
+                            )
+                          }
+                        >
+                          <FolderOpen size={13} aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </section>
         ) : (
           <section className="compressor-panel">
@@ -938,7 +1052,7 @@ export default function App() {
             <span className="status-item">VMAF {caps.has_vmaf ? "ready" : "off"}</span>
           )}
         </div>
-        <span>v1.2.2 / {t.statusRight}</span>
+        <span>v1.3.0 / {t.statusRight}</span>
       </footer>
     </div>
   );
