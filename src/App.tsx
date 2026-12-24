@@ -362,6 +362,8 @@ export default function App() {
               trim_start: trimStartActive ? item.trimStart : null,
               trim_end: trimEndActive ? item.trimEnd : null,
               duration_sec: dur,
+              width: item.info.width ?? 0,
+              height: item.info.height ?? 0,
               audio_bitrate_kbps: item.info.audio_bitrate_kbps ?? 192,
               rotation: item.info.rotation ?? 0,
               keep_metadata: keepMetadata,
@@ -1052,7 +1054,7 @@ export default function App() {
             <span className="status-item">VMAF {caps.has_vmaf ? "ready" : "off"}</span>
           )}
         </div>
-        <span>v1.3.1 / {t.statusRight}</span>
+        <span>v1.4.0 / {t.statusRight}</span>
       </footer>
     </div>
   );

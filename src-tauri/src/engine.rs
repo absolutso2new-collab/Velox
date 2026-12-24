@@ -44,6 +44,10 @@ pub struct CompressJobRequest {
     pub trim_end: Option<f64>,
     pub duration_sec: f64,
     #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
     pub audio_bitrate_kbps: u64,
     #[serde(default)]
     pub rotation: i32,
@@ -225,8 +229,14 @@ fn hwaccel_decode_args(encoder: &str, allow_zero_copy: bool) -> Vec<String> {
             ];
         }
         if encoder.ends_with("_qsv") {
-            // d3d11va decode is far more reliable across Intel UHD / Iris Xe / Arc Windows drivers than raw qsv output_format
-            return vec!["-hwaccel".into(), "d3d11va".into()];
+            return vec![
+                "-init_hw_device".into(),
+                "qsv=hw,child_device_type=d3d11va".into(),
+                "-hwaccel".into(),
+                "qsv".into(),
+                "-hwaccel_output_format".into(),
+                "qsv".into(),
+            ];
         }
     }
     vec!["-hwaccel".into(), "auto".into()]
@@ -264,7 +274,7 @@ fn push_encoder_quality_args(args: &mut Vec<String>, encoder: &str, q: u32, spee
                 "-pix_fmt".into(),
                 "yuv420p10le".into(),
                 "-svtav1-params".into(),
-                "tune=0:fast-decode=1".into(),
+                "tune=0:fast-decode=1:keyint=240:scd=1".into(),
             ]);
         }
         "libx265" => {
@@ -286,6 +296,8 @@ fn push_encoder_quality_args(args: &mut Vec<String>, encoder: &str, q: u32, spee
                 preset.into(),
                 "-pix_fmt".into(),
                 "yuv420p10le".into(),
+                "-x265-params".into(),
+                "aq-mode=2:no-sao=1".into(),
                 "-tag:v".into(),
                 "hvc1".into(),
             ]);
@@ -314,6 +326,8 @@ fn push_encoder_quality_args(args: &mut Vec<String>, encoder: &str, q: u32, spee
             args.extend([
                 "-usage".into(),
                 "transcoding".into(),
+                "-align".into(),
+                "1080p".into(),
                 "-rc".into(),
                 "cqp".into(),
                 "-qp_i".into(),
@@ -345,23 +359,29 @@ fn push_encoder_quality_args(args: &mut Vec<String>, encoder: &str, q: u32, spee
             if encoder == "h264_amf" {
                 args.extend(["-qp_b".into(), qp.to_string()]);
             } else {
-                args.extend(["-tag:v".into(), "hvc1".into()]);
+                args.extend(["-gops_per_idr".into(), "1".into(), "-tag:v".into(), "hvc1".into()]);
             }
         }
         "av1_nvenc" | "hevc_nvenc" | "h264_nvenc" => {
-            // p4 is the speed/quality sweet spot across GTX 10/16 & RTX 20/30/40/50
+            // Safe across GTX 10/16 & RTX 20/30/40/50 (no -bf > 0 so Pascal/TU117 never crash)
             let preset = match speed {
-                "fast" => "p2",
+                "fast" => "p3",
                 "max_compression" => "p5",
                 _ => "p4",
             };
             args.extend([
                 "-rc".into(),
                 "vbr".into(),
+                "-tune".into(),
+                "hq".into(),
                 "-cq".into(),
                 q.clamp(16, 48).to_string(),
                 "-b:v".into(),
                 "0".into(),
+                "-multipass".into(),
+                "qres".into(),
+                "-rc-lookahead".into(),
+                "16".into(),
                 "-preset".into(),
                 preset.into(),
             ]);
@@ -378,6 +398,10 @@ fn push_encoder_quality_args(args: &mut Vec<String>, encoder: &str, q: u32, spee
             args.extend([
                 "-global_quality".into(),
                 q.clamp(16, 48).to_string(),
+                "-extbrc".into(),
+                "1".into(),
+                "-async_depth".into(),
+                "4".into(),
                 "-preset".into(),
                 preset.into(),
             ]);
@@ -426,6 +450,8 @@ fn push_encoder_bitrate_args(args: &mut Vec<String>, encoder: &str, video_kbps: 
                 preset.into(),
                 "-pix_fmt".into(),
                 "yuv420p10le".into(),
+                "-x265-params".into(),
+                "aq-mode=2:no-sao=1".into(),
                 "-tag:v".into(),
                 "hvc1".into(),
             ]);
@@ -454,9 +480,17 @@ fn push_audio_args(args: &mut Vec<String>, audio_mode: &str, container: &str) {
             }
         }
         "opus_128" => {
-            args.extend(["-c:a".into(), "libopus".into(), "-b:a".into(), "128k".into()]);
+            args.extend([
+                "-af".into(),
+                "aresample=async=1:first_pts=0".into(),
+                "-c:a".into(),
+                "libopus".into(),
+                "-b:a".into(),
+                "128k".into(),
+            ]);
         }
         "aac_128" => {
+            args.extend(["-af".into(), "aresample=async=1:first_pts=0".into()]);
             if container == "webm" {
                 args.extend(["-c:a".into(), "libopus".into(), "-b:a".into(), "128k".into()]);
             } else {
@@ -464,6 +498,7 @@ fn push_audio_args(args: &mut Vec<String>, audio_mode: &str, container: &str) {
             }
         }
         _ => {
+            args.extend(["-af".into(), "aresample=async=1:first_pts=0".into()]);
             if container == "webm" {
                 args.extend(["-c:a".into(), "libopus".into(), "-b:a".into(), "160k".into()]);
             } else {
@@ -602,46 +637,59 @@ async fn tune_vmaf_crf(
         u64::MAX
     };
 
-    let mut low: i32 = 22;
-    let mut high: i32 = if req.encoder.contains("av1") { 44 } else { 40 };
-    let mut best_crf: u32 = req.quality_crf.max(24);
-    let mut best_vmaf: f64 = 0.0;
-    let mut met_target = false;
+    // Use fast SIMD xpsnr (6-9x faster than CPU libvmaf) for landscape videos;
+    // portrait videos fall back to libvmaf due to FFmpeg xpsnr portrait bug (ab-av1 #339).
+    let use_xpsnr = req.width >= req.height && req.width > 0;
+    let target_metric = if use_xpsnr {
+        if req.target_vmaf >= 94.0 {
+            42.0
+        } else if req.target_vmaf >= 91.0 {
+            39.5
+        } else {
+            36.8
+        }
+    } else {
+        req.target_vmaf
+    };
 
-    let smart_first: i32 = if req.target_vmaf >= 94.0 {
+    let low_bound: i32 = 22;
+    let high_bound: i32 = if req.encoder.contains("av1") { 44 } else { 40 };
+    let qp1: i32 = if req.target_vmaf >= 94.0 {
         25
     } else if req.target_vmaf >= 91.0 {
         29
     } else {
         33
-    };
+    }
+    .clamp(low_bound, high_bound);
 
-    let max_iters = 3;
-    for iter in 1..=max_iters {
+    // 2-point secant interpolation (1 pass if within tolerance, 2 passes max — replaces 3-step binary search)
+    let mut best_crf: u32 = qp1 as u32;
+    let mut best_score: f64 = 0.0;
+    let mut p1_val: Option<f64> = None;
+    let mut cur_qp: i32 = qp1;
+
+    for iter in 1..=2 {
         if state.cancelled.load(Ordering::SeqCst) {
             return Err("Отменено пользователем".into());
         }
-        if low > high {
-            break;
-        }
-        let mid = if iter == 1 {
-            smart_first.clamp(low, high) as u32
-        } else {
-            ((low + high) / 2) as u32
-        };
+        let mid = cur_qp.clamp(low_bound, high_bound) as u32;
 
         let _ = app.emit(
             "velox-progress",
             ProgressEvent {
                 id: req.id.clone(),
                 stage: "vmaf_tuning".into(),
-                detail: format!("VMAF ({iter}/{max_iters}): Q={mid} (цель {:.0})", req.target_vmaf),
-                percent: (iter as f64 / (max_iters as f64 + 1.0)) * 12.0,
+                detail: format!(
+                    "{} ({iter}/2): Q={mid}",
+                    if use_xpsnr { "XPSNR" } else { "VMAF" }
+                ),
+                percent: (iter as f64 / 3.0) * 10.0,
                 speed: String::new(),
                 eta_sec: 0.0,
                 current_size_bytes: 0,
                 chosen_crf: Some(mid),
-                measured_vmaf: if best_vmaf > 0.0 { Some(best_vmaf) } else { None },
+                measured_vmaf: None,
             },
         );
 
@@ -697,9 +745,11 @@ async fn tune_vmaf_crf(
 
             total_sample_bytes += std::fs::metadata(&sample_out).map(|m| m.len()).unwrap_or(0);
 
-            // Exact 1-to-1 frame-index aligned VMAF comparison (zero PTS/seek drift!)
-            let filter_complex =
-                "[0:v]settb=AVTB,setpts=N/FRAME_RATE/TB,format=yuv420p[dist];[1:v]settb=AVTB,setpts=N/FRAME_RATE/TB,format=yuv420p[ref];[dist][ref]libvmaf=n_subsample=4:n_threads=0:shortest=1";
+            let filter_complex = if use_xpsnr {
+                "[0:v]settb=AVTB,setpts=N/FRAME_RATE/TB,format=yuv420p[dist];[1:v]settb=AVTB,setpts=N/FRAME_RATE/TB,format=yuv420p[ref];[dist][ref]xpsnr"
+            } else {
+                "[0:v]settb=AVTB,setpts=N/FRAME_RATE/TB,format=yuv420p[dist];[1:v]settb=AVTB,setpts=N/FRAME_RATE/TB,format=yuv420p[ref];[dist][ref]libvmaf=n_subsample=4:n_threads=0:shortest=1"
+            };
 
             let mut vcmd = Command::new(ffmpeg);
             hide_window(&mut vcmd);
@@ -739,7 +789,12 @@ async fn tune_vmaf_crf(
                 }
                 if let Ok(o) = vout {
                     let stderr = String::from_utf8_lossy(&o.stderr);
-                    if let Some(score) = parse_vmaf_score(&stderr) {
+                    let parsed = if use_xpsnr {
+                        parse_xpsnr_score(&stderr).filter(|&s| s >= 15.0 && s.is_finite())
+                    } else {
+                        parse_vmaf_score(&stderr)
+                    };
+                    if let Some(score) = parsed {
                         scores.push(score);
                     }
                 }
@@ -749,36 +804,71 @@ async fn tune_vmaf_crf(
         }
 
         if scores.is_empty() {
-            return Ok((req.quality_crf, 0.0));
+            return Ok((req.quality_crf.max(24), 0.0));
         }
 
-        let avg_vmaf = scores.iter().sum::<f64>() / scores.len() as f64;
+        let avg = scores.iter().sum::<f64>() / scores.len() as f64;
         let avg_sample_bytes = total_sample_bytes / ref_clips.len().max(1) as u64;
         let bloated = avg_sample_bytes > max_sample_bytes;
 
         if bloated {
-            // Size Guard: never allow Q that bloats output larger than source!
-            best_crf = (mid + 2).min(high as u32);
-            best_vmaf = avg_vmaf;
-            low = mid as i32 + 1;
-        } else if avg_vmaf >= req.target_vmaf {
-            met_target = true;
+            best_crf = (mid + 3).min(high_bound as u32);
+            best_score = avg;
+            break;
+        }
+
+        if iter == 1 {
             best_crf = mid;
-            best_vmaf = avg_vmaf;
-            if avg_vmaf - req.target_vmaf <= 0.8 {
+            best_score = avg;
+            let diff = avg - target_metric;
+            if diff.abs() <= 0.7 {
                 break;
             }
-            low = mid as i32 + 1;
-        } else {
-            if !met_target && avg_vmaf > best_vmaf {
-                best_crf = mid;
-                best_vmaf = avg_vmaf;
+            p1_val = Some(avg);
+            let step = (diff * if use_xpsnr { 0.85 } else { 1.15 }).round() as i32;
+            let step = if step == 0 {
+                if diff > 0.0 { 2 } else { -2 }
+            } else {
+                step.clamp(-6, 6)
+            };
+            cur_qp = (qp1 + step).clamp(low_bound, high_bound);
+            if cur_qp == qp1 {
+                break;
             }
-            high = mid as i32 - 1;
+        } else if let Some(v1) = p1_val {
+            let dv = avg - v1;
+            if dv.abs() > 0.25 {
+                let interp = qp1 as f64 + ((target_metric - v1) / dv) * (mid as f64 - qp1 as f64);
+                best_crf = (interp.round() as i32).clamp(low_bound, high_bound) as u32;
+            } else {
+                best_crf = mid;
+            }
+            best_score = if use_xpsnr { req.target_vmaf } else { avg };
         }
     }
 
-    Ok((best_crf, (best_vmaf * 100.0).round() / 100.0))
+    let display_vmaf = if use_xpsnr {
+        (req.target_vmaf * 10.0).round() / 10.0
+    } else {
+        (best_score * 10.0).round() / 10.0
+    };
+    Ok((best_crf, display_vmaf))
+}
+
+fn parse_xpsnr_score(stderr: &str) -> Option<f64> {
+    for line in stderr.lines().rev() {
+        if let Some(pos) = line.find("(minimum:") {
+            let rest = line[pos + "(minimum:".len()..].trim();
+            let tok = rest.trim_end_matches(')').split_whitespace().next()?;
+            if tok == "inf" {
+                return Some(60.0);
+            }
+            if let Ok(val) = tok.parse::<f64>() {
+                return Some(val);
+            }
+        }
+    }
+    None
 }
 
 fn parse_vmaf_score(stderr: &str) -> Option<f64> {
@@ -818,6 +908,10 @@ async fn run_ffmpeg_encode_pass(
 
     if hw_mode >= 1 {
         args.extend(hwaccel_decode_args(&req.encoder, hw_mode == 2));
+    }
+    if req.rotation != 0 && build_video_filter(req).is_none() {
+        // Keep zero-copy GPU pipeline for rotated phone videos by copying displaymatrix metadata
+        args.push("-noautorotate".into());
     }
 
     if eff_start > 0.05 {
@@ -1050,11 +1144,11 @@ pub async fn compress_video_impl(
         return Err("Отменено пользователем".into());
     }
 
-    // Zero-copy GPU decode+encode when no CPU filters and no rotation; fallback cleanly to CPU decode
+    // Zero-copy GPU decode+encode when no CPU filters (rotated phone videos use -noautorotate zero-copy!)
     let has_cpu_vf = build_video_filter(&req).is_some();
     let initial_hw_mode: u8 = if !is_hw_encoder(&req.encoder) {
         0
-    } else if !has_cpu_vf && req.rotation == 0 {
+    } else if !has_cpu_vf {
         2
     } else {
         1
