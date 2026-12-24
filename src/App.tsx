@@ -286,12 +286,24 @@ export default function App() {
     if (pickingRef.current) return;
     pickingRef.current = true;
     try {
-      const selected = await open({ directory: true, multiple: false });
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        defaultPath: outputDir || caps?.default_output_dir || undefined,
+      });
       if (typeof selected === "string") setOutputDir(selected);
     } catch {
       // ignore dialog cancel
     } finally {
       pickingRef.current = false;
+    }
+  }
+
+  async function openOutputFolder() {
+    try {
+      await invoke("open_output_folder", { path: outputDir || null });
+    } catch (err) {
+      setProbeError(String(err));
     }
   }
 
@@ -498,9 +510,12 @@ export default function App() {
           <button
             type="button"
             className="ghost-btn"
-            disabled={isRunning}
-            onClick={pickOutputFolder}
-            title={outputDir || caps?.default_output_dir || t.sameFolder}
+            onClick={openOutputFolder}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              if (!isRunning) pickOutputFolder();
+            }}
+            title={`${outputDir || caps?.default_output_dir || t.sameFolder}`}
           >
             <FolderOpen size={14} aria-hidden="true" />
             {folderLabel(outputDir, t.sameFolder)}
@@ -1054,7 +1069,7 @@ export default function App() {
             <span className="status-item">VMAF {caps.has_vmaf ? "ready" : "off"}</span>
           )}
         </div>
-        <span>v1.4.1 / {t.statusRight}</span>
+        <span>v1.4.2 / {t.statusRight}</span>
       </footer>
     </div>
   );

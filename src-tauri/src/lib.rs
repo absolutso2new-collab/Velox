@@ -93,6 +93,30 @@ async fn open_video_file(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn open_output_folder(app: AppHandle, path: Option<String>) -> Result<(), String> {
+    let dir = match path.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => default_compressed_dir(&app),
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let canon = std::fs::canonicalize(&dir).map_err(|_| "Папка не найдена".to_string())?;
+    if !canon.is_dir() {
+        return Err("Указанный путь не является папкой".into());
+    }
+    let clean = strip_win_verbatim(&canon);
+    #[cfg(windows)]
+    {
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let explorer = PathBuf::from(sys_root).join("explorer.exe");
+        std::process::Command::new(explorer)
+            .arg(&clean)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn reveal_in_folder(app: AppHandle, path: String) -> Result<(), String> {
     let canon = validate_local_video_path(&path)?;
     let clean = strip_win_verbatim(&canon);
@@ -128,6 +152,7 @@ pub fn run() {
             compress_video,
             cancel_compression,
             open_video_file,
+            open_output_folder,
             reveal_in_folder,
         ])
         .run(tauri::generate_context!())
