@@ -1,6 +1,6 @@
 [package]
 name = "velox"
-version = "1.0.0"
+version = "1.0.1"
 description = "Velox — Local Studio Video Compressor (AV1, HEVC, VMAF) by w3ritt"
 authors = ["w3ritt"]
 edition = "2021"

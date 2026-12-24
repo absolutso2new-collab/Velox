@@ -4,18 +4,14 @@ import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
 import {
-  Cpu,
   Download,
   Film,
   FolderOpen,
   Play,
   Plus,
   Scissors,
-  Sparkles,
   Square,
   Trash2,
-  Upload,
-  Zap,
 } from "lucide-react";
 import { dict, formatBytes, formatTime } from "./i18n";
 import {
@@ -29,7 +25,28 @@ import {
   VideoInfo,
 } from "./types";
 
-const VIDEO_EXTS = ["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "mts", "flv", "wmv", "mpg", "mpeg"];
+const VIDEO_EXTS = [
+  "mp4",
+  "mkv",
+  "mov",
+  "avi",
+  "webm",
+  "m4v",
+  "ts",
+  "mts",
+  "flv",
+  "wmv",
+  "mpg",
+  "mpeg",
+];
+
+function VeloxMark() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M2.2 3H5.1L8 10.6L10.9 3H13.8L9.35 13.5H6.65L2.2 3Z" fill="#EDEDEF" />
+    </svg>
+  );
+}
 
 export default function App() {
   const [lang, setLang] = useState<Lang>("ru");
@@ -44,7 +61,7 @@ export default function App() {
   const [isRunning, setIsRunning] = useState(false);
   const cancelRef = useRef(false);
 
-  // Settings
+  // Compression settings
   const [mode, setMode] = useState<Mode>("vmaf");
   const [targetVmaf, setTargetVmaf] = useState<number>(95);
   const [qualityCrf, setQualityCrf] = useState<number>(26);
@@ -58,7 +75,6 @@ export default function App() {
   const [keepMetadata, setKeepMetadata] = useState<boolean>(true);
   const [outputDir, setOutputDir] = useState<string>("");
 
-  // Detect system capabilities on mount
   useEffect(() => {
     invoke<SystemCapabilities>("detect_capabilities").then((c) => {
       setCaps(c);
@@ -67,7 +83,6 @@ export default function App() {
     });
   }, []);
 
-  // Listen for progress & ffmpeg install & drag-drop
   useEffect(() => {
     const unlistenProgress = listen<ProgressEvent>("velox-progress", (e) => {
       const ev = e.payload;
@@ -83,9 +98,7 @@ export default function App() {
     const unlistenDrop = listen<{ paths?: string[] }>("tauri://drag-drop", (e) => {
       setIsDragging(false);
       const paths = e.payload?.paths;
-      if (paths && paths.length > 0) {
-        addPaths(paths);
-      }
+      if (paths && paths.length > 0) addPaths(paths);
     });
 
     const unlistenEnter = listen("tauri://drag-enter", () => setIsDragging(true));
@@ -139,14 +152,12 @@ export default function App() {
 
   async function pickOutputFolder() {
     const selected = await open({ directory: true, multiple: false });
-    if (typeof selected === "string") {
-      setOutputDir(selected);
-    }
+    if (typeof selected === "string") setOutputDir(selected);
   }
 
   async function handleInstallFfmpeg() {
     setInstallingFf(true);
-    setInstallMsg("Подготовка...");
+    setInstallMsg("Downloading...");
     try {
       const c = await invoke<SystemCapabilities>("install_ffmpeg");
       setCaps(c);
@@ -160,7 +171,9 @@ export default function App() {
 
   async function startCompression() {
     if (isRunning) return;
-    const targets = queue.filter((q) => q.status === "queued" || q.status === "error" || q.status === "cancelled");
+    const targets = queue.filter(
+      (q) => q.status === "queued" || q.status === "error" || q.status === "cancelled"
+    );
     if (targets.length === 0) return;
 
     setIsRunning(true);
@@ -211,7 +224,11 @@ export default function App() {
         setQueue((prev) =>
           prev.map((x) =>
             x.id === item.id
-              ? { ...x, status: isCancel ? "cancelled" : "error", error: isCancel ? undefined : msg }
+              ? {
+                  ...x,
+                  status: isCancel ? "cancelled" : "error",
+                  error: isCancel ? undefined : msg,
+                }
               : x
           )
         );
@@ -228,7 +245,9 @@ export default function App() {
   }
 
   const pendingCount = useMemo(
-    () => queue.filter((q) => q.status === "queued" || q.status === "error" || q.status === "cancelled").length,
+    () =>
+      queue.filter((q) => q.status === "queued" || q.status === "error" || q.status === "cancelled")
+        .length,
     [queue]
   );
 
@@ -243,46 +262,70 @@ export default function App() {
     [queue]
   );
 
-  const hwAvailable = caps?.encoders.some((e) => e.hw) ?? false;
+  const activeEncoderInfo = useMemo(
+    () => caps?.encoders.find((e) => e.id === encoder),
+    [caps, encoder]
+  );
+
+  const ffmpegShortVer = useMemo(() => {
+    if (!caps?.ffmpeg_version) return "";
+    const parts = caps.ffmpeg_version.split(/\s+/);
+    const v = parts[2] || parts[1] || "";
+    return v.split("-")[0];
+  }, [caps]);
 
   return (
     <div className="app">
-      {/* Header */}
-      <header className="header">
-        <div className="brand">
-          <div className="brand-mark">
-            <Zap size={18} color="#22d3ee" strokeWidth={2.4} />
+      {/* Native Top Toolbar */}
+      <header className="toolbar">
+        <div className="toolbar-left">
+          <div className="brand">
+            <VeloxMark />
+            <span className="brand-name">Velox</span>
+            <span className="brand-ver">1.0.1</span>
           </div>
-          <div>
-            <div className="brand-title">
-              <h1>Velox</h1>
-              <span className="version-pill">v1.0.0</span>
-            </div>
-            <div className="brand-sub">{t.subtitle}</div>
-          </div>
+
+          <button type="button" className="tool-btn" onClick={pickVideos} disabled={isRunning}>
+            <Plus size={13} aria-hidden="true" />
+            {t.addVideos}
+          </button>
+
+          {queue.some((q) => q.status === "done") && (
+            <button
+              type="button"
+              className="tool-btn ghost"
+              disabled={isRunning}
+              onClick={() => setQueue((prev) => prev.filter((x) => x.status !== "done"))}
+            >
+              {t.clearDone}
+            </button>
+          )}
+
+          {queue.length > 0 && (
+            <button
+              type="button"
+              className="tool-btn ghost"
+              disabled={isRunning}
+              onClick={() => setQueue([])}
+            >
+              {t.clearAll}
+            </button>
+          )}
         </div>
 
-        <div className="header-right">
-          {caps?.ffmpeg_found && (
-            <>
-              <span className={`badge ${hwAvailable ? "ok" : ""}`}>
-                <Cpu size={13} />
-                {hwAvailable ? t.hwReady : t.cpuOnly}
-              </span>
-              {caps.has_vmaf && (
-                <span className="badge vmaf">
-                  <Sparkles size={13} />
-                  {t.vmafReady}
-                </span>
-              )}
-            </>
-          )}
-          <button className="icon-btn" onClick={pickOutputFolder} title={outputDir || t.sameFolder}>
-            <FolderOpen size={14} />
+        <div className="toolbar-right">
+          <button
+            type="button"
+            className="tool-btn ghost"
+            onClick={pickOutputFolder}
+            title={outputDir || t.sameFolder}
+          >
+            <FolderOpen size={13} aria-hidden="true" />
             {outputDir ? outputDir.split(/[\\/]/).pop() : t.sameFolder}
           </button>
           <button
-            className="icon-btn"
+            type="button"
+            className="tool-btn mono"
             onClick={() => setLang((l) => (l === "ru" ? "en" : "ru"))}
           >
             {lang === "ru" ? "RU" : "EN"}
@@ -290,508 +333,553 @@ export default function App() {
         </div>
       </header>
 
-      {/* Missing FFmpeg Banner */}
+      {/* Missing FFmpeg Bar */}
       {caps && !caps.ffmpeg_found && (
-        <div className="missing-banner">
-          <div>
+        <div className="notice-bar">
+          <div className="notice-text">
             <strong>{t.ffmpegMissingTitle}</strong>
-            <div className="hint-text" style={{ marginTop: 3 }}>
-              {installMsg || t.ffmpegMissingDesc}
-            </div>
+            {installMsg && <span>{installMsg}</span>}
           </div>
-          <button className="btn-primary" disabled={installingFf} onClick={handleInstallFfmpeg}>
-            <Download size={15} />
+          <button
+            type="button"
+            className="tool-btn"
+            disabled={installingFf}
+            onClick={handleInstallFfmpeg}
+          >
+            <Download size={13} aria-hidden="true" />
             {installingFf ? t.installing : t.installFfmpeg}
           </button>
         </div>
       )}
 
-      {/* Main 2-column Workspace */}
+      {/* Main Split Workspace */}
       <main className="workspace">
-        {/* Left: Queue / Dropzone */}
-        <section className="panel">
-          <div className="queue-toolbar">
-            <div className="queue-actions">
-              <button className="icon-btn" onClick={pickVideos} disabled={isRunning}>
-                <Plus size={14} />
-                {queue.length === 0 ? t.pickFiles : t.addMore}
-              </button>
-              {queue.some((q) => q.status === "done") && (
-                <button
-                  className="icon-btn"
-                  disabled={isRunning}
-                  onClick={() => setQueue((prev) => prev.filter((x) => x.status !== "done"))}
-                >
-                  {t.clearDone}
-                </button>
-              )}
-            </div>
-            {queue.length > 0 && (
-              <button
-                className="icon-btn"
-                disabled={isRunning}
-                onClick={() => setQueue([])}
-              >
-                <Trash2 size={13} />
-                {t.clearAll}
-              </button>
-            )}
+        {/* Left: Technical Queue Table */}
+        <section className={`queue-pane ${isDragging ? "dragging" : ""}`}>
+          <div className="queue-header">
+            <span>{t.colFile}</span>
+            <span>{t.colSpecs}</span>
+            <span>{t.colSize}</span>
+            <span style={{ textAlign: "right" }}>{t.colStatus}</span>
           </div>
 
-          <div className="dropzone-wrap">
+          <div className="queue-scroll">
             {queue.length === 0 ? (
-              <div
-                className={`dropzone ${isDragging ? "dragging" : ""}`}
-                onClick={pickVideos}
-              >
-                <div className="drop-icon">
-                  <Upload size={26} />
+              <div className="empty-state" title={t.emptyTooltip}>
+                <Film size={20} strokeWidth={1.5} className="empty-icon" aria-hidden="true" />
+                <div className="empty-title">{t.emptyTitle}</div>
+                <div className="empty-formats">
+                  <span>mp4</span>
+                  <span>mkv</span>
+                  <span>mov</span>
+                  <span>avi</span>
+                  <span>webm</span>
+                  <span>ts</span>
                 </div>
-                <h2>{t.dropTitle}</h2>
-                <p>{t.dropSub}</p>
-                <button
-                  className="btn-primary"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    pickVideos();
-                  }}
-                >
-                  <Film size={15} />
-                  {t.pickFiles}
+                <button type="button" className="tool-btn" onClick={pickVideos}>
+                  <Plus size={13} aria-hidden="true" />
+                  {t.addVideos}
                 </button>
-                <div className="format-chips">
-                  {["MP4", "MKV", "MOV", "AVI", "WEBM", "TS", "4K HDR", "100+ GB"].map((f) => (
-                    <span className="chip" key={f}>
-                      {f}
-                    </span>
-                  ))}
-                </div>
               </div>
             ) : (
-              <div className="queue-list">
-                {queue.map((item) => (
-                  <div className={`video-card ${item.status}`} key={item.id}>
-                    <div className="video-row">
+              queue.map((item) => (
+                <div className="queue-item" key={item.id}>
+                  <div className="queue-row">
+                    <div className="file-cell">
                       <div className="thumb">
                         {item.info.thumbnail_data_url ? (
                           <img src={item.info.thumbnail_data_url} alt="" />
                         ) : (
-                          <Film size={20} />
+                          <Film size={15} aria-hidden="true" />
                         )}
                       </div>
-
-                      <div className="video-meta">
-                        <div className="video-name" title={item.info.path}>
-                          {item.info.file_name}
-                        </div>
-                        <div className="video-specs">
-                          <span>
-                            {item.info.width}×{item.info.height}
-                          </span>
-                          <span>·</span>
-                          <span>{Math.round(item.info.fps)} FPS</span>
-                          <span>·</span>
-                          <span>{item.info.video_codec}</span>
-                          <span>·</span>
-                          <span>{formatTime(item.info.duration_sec)}</span>
-                          <span>·</span>
-                          <strong style={{ color: "var(--text)" }}>
-                            {formatBytes(item.info.size_bytes)}
-                          </strong>
-                          {item.info.is_hdr && <span className="hdr-tag">10-bit / HDR</span>}
-                        </div>
-                      </div>
-
-                      <div className="card-btns">
-                        {item.status !== "running" && item.info.duration_sec > 2 && (
-                          <button
-                            className={`mini-btn ${item.showTrim ? "active" : ""}`}
-                            onClick={() =>
-                              setQueue((prev) =>
-                                prev.map((x) =>
-                                  x.id === item.id ? { ...x, showTrim: !x.showTrim } : x
-                                )
-                              )
-                            }
-                            title={t.trim}
-                          >
-                            <Scissors size={12} />
-                            {t.trim}
-                          </button>
-                        )}
-                        {item.status !== "running" && (
-                          <button
-                            className="mini-btn"
-                            onClick={() =>
-                              setQueue((prev) => prev.filter((x) => x.id !== item.id))
-                            }
-                          >
-                            <Trash2 size={12} />
-                          </button>
-                        )}
-                      </div>
+                      <span className="file-name" title={item.info.path}>
+                        {item.info.file_name}
+                      </span>
                     </div>
 
-                    {/* Trim controls */}
-                    {item.showTrim && (
-                      <div className="trim-box">
-                        <div className="trim-col">
-                          <span>Start: {formatTime(item.trimStart)}</span>
-                          <input
-                            type="range"
-                            min={0}
-                            max={Math.max(1, Math.floor(item.info.duration_sec) - 1)}
-                            value={item.trimStart}
-                            onChange={(e) => {
-                              const val = Number(e.target.value);
-                              setQueue((prev) =>
-                                prev.map((x) =>
-                                  x.id === item.id
-                                    ? { ...x, trimStart: Math.min(val, x.trimEnd - 1) }
-                                    : x
-                                )
-                              );
-                            }}
-                          />
-                        </div>
-                        <div className="trim-col">
-                          <span>End: {formatTime(item.trimEnd)}</span>
-                          <input
-                            type="range"
-                            min={1}
-                            max={Math.max(1, Math.floor(item.info.duration_sec))}
-                            value={item.trimEnd}
-                            onChange={(e) => {
-                              const val = Number(e.target.value);
-                              setQueue((prev) =>
-                                prev.map((x) =>
-                                  x.id === item.id
-                                    ? { ...x, trimEnd: Math.max(val, x.trimStart + 1) }
-                                    : x
-                                )
-                              );
-                            }}
-                          />
-                        </div>
-                      </div>
-                    )}
+                    <div className="specs-cell">
+                      <span>
+                        {item.info.width}×{item.info.height}
+                      </span>
+                      <span>{Math.round(item.info.fps)}fps</span>
+                      <span>{item.info.video_codec.toLowerCase()}</span>
+                      <span>{formatTime(item.info.duration_sec)}</span>
+                      {item.info.is_hdr && <span className="hdr-mark">10-bit</span>}
+                    </div>
 
-                    {/* Running Progress */}
-                    {item.status === "running" && item.progress && (
-                      <div className="progress-box">
-                        <div className="progress-head">
-                          <span>{item.progress.detail}</span>
-                          <span>
-                            <strong>{item.progress.percent.toFixed(1)}%</strong>
-                            {item.progress.speed ? ` · ${item.progress.speed}` : ""}
-                            {item.progress.eta_sec > 0
-                              ? ` · ETA ${formatTime(item.progress.eta_sec)}`
-                              : ""}
-                          </span>
-                        </div>
-                        <div className="progress-track">
-                          <div
-                            className="progress-fill"
-                            style={{ width: `${Math.max(2, item.progress.percent)}%` }}
-                          />
-                        </div>
-                      </div>
-                    )}
+                    <div className="size-cell">{formatBytes(item.info.size_bytes)}</div>
 
-                    {/* Done Result */}
-                    {item.status === "done" && item.result && (
-                      <div className="result-strip">
-                        <div className="result-nums">
-                          <span>
-                            {formatBytes(item.result.input_size_bytes)} →{" "}
-                            <strong>{formatBytes(item.result.output_size_bytes)}</strong>
-                          </span>
-                          <span className="saved-badge">
-                            {item.result.saved_percent >= 0
-                              ? `-${item.result.saved_percent}%`
-                              : `+${Math.abs(item.result.saved_percent)}%`}
-                          </span>
-                          {item.result.measured_vmaf && (
-                            <span className="vmaf-pill">
-                              VMAF {item.result.measured_vmaf.toFixed(1)}
-                            </span>
-                          )}
-                          <span className="hint-text">{item.result.elapsed_sec}s</span>
-                        </div>
-                        <div className="card-btns">
-                          <button
-                            className="mini-btn"
-                            onClick={() => openPath(item.result!.output_path)}
-                          >
-                            <Play size={11} />
-                            {t.openFile}
-                          </button>
-                          <button
-                            className="mini-btn"
-                            onClick={() =>
-                              invoke("reveal_in_folder", { path: item.result!.output_path })
-                            }
-                          >
-                            <FolderOpen size={11} />
-                            {t.showInFolder}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Error */}
-                    {item.status === "error" && item.error && (
-                      <div className="error-strip">{item.error}</div>
-                    )}
+                    <div className="actions-cell">
+                      {item.status !== "running" && item.info.duration_sec > 2 && (
+                        <button
+                          type="button"
+                          className={`mini-btn ${item.showTrim ? "active" : ""}`}
+                          onClick={() =>
+                            setQueue((prev) =>
+                              prev.map((x) =>
+                                x.id === item.id ? { ...x, showTrim: !x.showTrim } : x
+                              )
+                            )
+                          }
+                        >
+                          <Scissors size={11} aria-hidden="true" />
+                          {t.trim}
+                        </button>
+                      )}
+                      {item.status !== "running" && (
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          aria-label="Remove"
+                          onClick={() =>
+                            setQueue((prev) => prev.filter((x) => x.id !== item.id))
+                          }
+                        >
+                          <Trash2 size={11} aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
                   </div>
-                ))}
-              </div>
+
+                  {item.showTrim && (
+                    <div className="trim-bar">
+                      <div className="trim-col">
+                        <span className="mono">IN {formatTime(item.trimStart)}</span>
+                        <input
+                          type="range"
+                          min={0}
+                          max={Math.max(1, Math.floor(item.info.duration_sec) - 1)}
+                          value={item.trimStart}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            setQueue((prev) =>
+                              prev.map((x) =>
+                                x.id === item.id
+                                  ? { ...x, trimStart: Math.min(val, x.trimEnd - 1) }
+                                  : x
+                              )
+                            );
+                          }}
+                        />
+                      </div>
+                      <div className="trim-col">
+                        <span className="mono">OUT {formatTime(item.trimEnd)}</span>
+                        <input
+                          type="range"
+                          min={1}
+                          max={Math.max(1, Math.floor(item.info.duration_sec))}
+                          value={item.trimEnd}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            setQueue((prev) =>
+                              prev.map((x) =>
+                                x.id === item.id
+                                  ? { ...x, trimEnd: Math.max(val, x.trimStart + 1) }
+                                  : x
+                              )
+                            );
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {item.status === "running" && item.progress && (
+                    <div className="progress-wrap">
+                      <div className="progress-meta">
+                        <span>{item.progress.detail}</span>
+                        <span className="mono">
+                          {item.progress.percent.toFixed(1)}%
+                          {item.progress.speed ? ` · ${item.progress.speed}` : ""}
+                          {item.progress.eta_sec > 0
+                            ? ` · ETA ${formatTime(item.progress.eta_sec)}`
+                            : ""}
+                        </span>
+                      </div>
+                      <div className="progress-track">
+                        <div
+                          className="progress-fill"
+                          style={{
+                            transform: `scaleX(${Math.max(0.02, Math.min(1, item.progress.percent / 100))})`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {item.status === "done" && item.result && (
+                    <div className="result-bar">
+                      <div className="result-stats mono">
+                        <span>
+                          {formatBytes(item.result.input_size_bytes)} →{" "}
+                          <strong>{formatBytes(item.result.output_size_bytes)}</strong>
+                        </span>
+                        <span className="delta-ok">
+                          {item.result.saved_percent >= 0
+                            ? `-${item.result.saved_percent}%`
+                            : `+${Math.abs(item.result.saved_percent)}%`}
+                        </span>
+                        {item.result.measured_vmaf && (
+                          <span>VMAF {item.result.measured_vmaf.toFixed(1)}</span>
+                        )}
+                        <span>{item.result.elapsed_sec}s</span>
+                      </div>
+                      <div className="actions-cell">
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          onClick={() => openPath(item.result!.output_path)}
+                        >
+                          <Play size={10} aria-hidden="true" />
+                          {t.openFile}
+                        </button>
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          onClick={() =>
+                            invoke("reveal_in_folder", { path: item.result!.output_path })
+                          }
+                        >
+                          <FolderOpen size={10} aria-hidden="true" />
+                          {t.showInFolder}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {item.status === "error" && item.error && (
+                    <div className="error-line">{item.error}</div>
+                  )}
+                </div>
+              ))
             )}
           </div>
         </section>
 
-        {/* Right: Settings Panel */}
-        <aside className="panel">
-          <div className="settings-body">
-            {/* Mode Tabs */}
-            <div>
-              <div className="seg-tabs">
+        {/* Right: Property Inspector */}
+        <aside className="inspector">
+          <div className="inspector-scroll">
+            {/* Section 1: Compression Mode */}
+            <div className="insp-section">
+              <div className="insp-title">{t.secMode}</div>
+              <div className="seg-group" role="tablist">
                 <button
-                  className={`seg-tab ${mode === "vmaf" ? "active" : ""}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === "vmaf"}
+                  className={`seg-btn mono ${mode === "vmaf" ? "active" : ""}`}
                   onClick={() => setMode("vmaf")}
                 >
                   {t.modeVmaf}
                 </button>
                 <button
-                  className={`seg-tab ${mode === "quality" ? "active" : ""}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === "quality"}
+                  className={`seg-btn mono ${mode === "quality" ? "active" : ""}`}
                   onClick={() => setMode("quality")}
                 >
                   {t.modeQuality}
                 </button>
                 <button
-                  className={`seg-tab ${mode === "target_size" ? "active" : ""}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === "target_size"}
+                  className={`seg-btn ${mode === "target_size" ? "active" : ""}`}
                   onClick={() => setMode("target_size")}
                 >
                   {t.modeSize}
                 </button>
               </div>
+
+              {mode === "vmaf" && (
+                <>
+                  <div className="preset-grid">
+                    {[
+                      { v: 95, label: t.vmafIndistinguishable },
+                      { v: 92, label: t.vmafBalanced },
+                      { v: 88, label: t.vmafCompact },
+                    ].map((p) => (
+                      <button
+                        type="button"
+                        key={p.v}
+                        className={`preset-item ${targetVmaf === p.v ? "active" : ""}`}
+                        onClick={() => setTargetVmaf(p.v)}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="field-block">
+                    <label className="field-head" htmlFor="vmaf-range" title={t.vmafTooltip}>
+                      <span>{t.vmafTarget}</span>
+                      <span className="val">{targetVmaf}</span>
+                    </label>
+                    <div className="vmaf-scale-wrap">
+                      <input
+                        id="vmaf-range"
+                        type="range"
+                        min={82}
+                        max={98}
+                        step={1}
+                        value={targetVmaf}
+                        onChange={(e) => setTargetVmaf(Number(e.target.value))}
+                      />
+                      <div className="vmaf-ticks" aria-hidden="true">
+                        {[82, 86, 90, 94, 98].map((tick) => (
+                          <span
+                            key={tick}
+                            className={`vmaf-tick ${Math.abs(targetVmaf - tick) <= 2 ? "active" : ""}`}
+                          >
+                            <span className="vmaf-tick-mark" />
+                            <span>{tick}</span>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                    {caps && !caps.has_vmaf && <div className="hint-warn">{t.noVmafNote}</div>}
+                  </div>
+                </>
+              )}
+
+              {mode === "quality" && (
+                <>
+                  <div className="preset-grid four">
+                    {[
+                      { q: 20, label: t.crfStudio },
+                      { q: 26, label: t.crfBalance },
+                      { q: 32, label: t.crfCompact },
+                      { q: 38, label: t.crfUltra },
+                    ].map((p) => (
+                      <button
+                        type="button"
+                        key={p.q}
+                        className={`preset-item ${qualityCrf === p.q ? "active" : ""}`}
+                        onClick={() => setQualityCrf(p.q)}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="field-block">
+                    <label className="field-head" htmlFor="crf-range" title={t.crfTooltip}>
+                      <span>{t.crfLabel}</span>
+                      <span className="val">Q {qualityCrf}</span>
+                    </label>
+                    <input
+                      id="crf-range"
+                      type="range"
+                      min={14}
+                      max={45}
+                      step={1}
+                      value={qualityCrf}
+                      onChange={(e) => setQualityCrf(Number(e.target.value))}
+                    />
+                  </div>
+                </>
+              )}
+
+              {mode === "target_size" && (
+                <>
+                  <div className="preset-grid five">
+                    {[8, 25, 50, 100, 500].map((mb) => (
+                      <button
+                        type="button"
+                        key={mb}
+                        className={`preset-item ${targetSizeMb === mb ? "active" : ""}`}
+                        onClick={() => setTargetSizeMb(mb)}
+                      >
+                        {mb}M
+                      </button>
+                    ))}
+                  </div>
+                  <div>
+                    <label className="field-label" htmlFor="target-mb-input">
+                      {t.targetMbLabel}
+                    </label>
+                    <input
+                      id="target-mb-input"
+                      type="number"
+                      min={1}
+                      max={100000}
+                      value={targetSizeMb}
+                      onChange={(e) => setTargetSizeMb(Math.max(1, Number(e.target.value)))}
+                    />
+                  </div>
+                </>
+              )}
             </div>
 
-            {/* Mode-specific Controls */}
-            {mode === "vmaf" && (
-              <div>
-                <div className="preset-row">
-                  <button
-                    className={`preset-btn ${targetVmaf === 95 ? "active" : ""}`}
-                    onClick={() => setTargetVmaf(95)}
-                  >
-                    {t.vmafIndistinguishable}
-                  </button>
-                  <button
-                    className={`preset-btn ${targetVmaf === 92 ? "active" : ""}`}
-                    onClick={() => setTargetVmaf(92)}
-                  >
-                    {t.vmafBalanced}
-                  </button>
-                  <button
-                    className={`preset-btn ${targetVmaf === 88 ? "active" : ""}`}
-                    onClick={() => setTargetVmaf(88)}
-                  >
-                    {t.vmafCompact}
-                  </button>
-                </div>
-                <div className="slider-row">
-                  <div className="slider-top">
-                    <span>{t.vmafTarget}</span>
-                    <strong>VMAF {targetVmaf}</strong>
-                  </div>
-                  <input
-                    type="range"
-                    min={82}
-                    max={98}
-                    step={1}
-                    value={targetVmaf}
-                    onChange={(e) => setTargetVmaf(Number(e.target.value))}
-                  />
-                  <div className="hint-text">
-                    {caps && !caps.has_vmaf ? t.noVmafNote : t.vmafHint}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {mode === "quality" && (
-              <div>
-                <div className="preset-row four">
-                  {[
-                    { label: t.crfStudio, q: 20 },
-                    { label: t.crfBalance, q: 26 },
-                    { label: t.crfCompact, q: 32 },
-                    { label: t.crfUltra, q: 38 },
-                  ].map((p) => (
-                    <button
-                      key={p.q}
-                      className={`preset-btn ${qualityCrf === p.q ? "active" : ""}`}
-                      onClick={() => setQualityCrf(p.q)}
-                    >
-                      {p.label}
-                    </button>
-                  ))}
-                </div>
-                <div className="slider-row">
-                  <div className="slider-top">
-                    <span>{t.crfLabel}</span>
-                    <strong>Q {qualityCrf}</strong>
-                  </div>
-                  <input
-                    type="range"
-                    min={14}
-                    max={45}
-                    step={1}
-                    value={qualityCrf}
-                    onChange={(e) => setQualityCrf(Number(e.target.value))}
-                  />
-                </div>
-              </div>
-            )}
-
-            {mode === "target_size" && (
-              <div>
-                <div className="preset-row five">
-                  {[8, 25, 50, 100, 500].map((mb) => (
-                    <button
-                      key={mb}
-                      className={`preset-btn ${targetSizeMb === mb ? "active" : ""}`}
-                      onClick={() => setTargetSizeMb(mb)}
-                    >
-                      {mb} MB
-                    </button>
-                  ))}
-                </div>
-                <div className="section-label">{t.targetMbLabel}</div>
-                <input
-                  type="number"
-                  min={1}
-                  max={100000}
-                  value={targetSizeMb}
-                  onChange={(e) => setTargetSizeMb(Math.max(1, Number(e.target.value)))}
-                />
-              </div>
-            )}
-
-            {/* Encoder */}
-            <div>
-              <div className="section-label">{t.encoder}</div>
-              <select value={encoder} onChange={(e) => setEncoder(e.target.value)}>
+            {/* Section 2: Encoder & Preset */}
+            <div className="insp-section">
+              <label className="insp-title" htmlFor="encoder-select">
+                {t.secEncoder}
+              </label>
+              <select
+                id="encoder-select"
+                className="mono"
+                value={encoder}
+                onChange={(e) => setEncoder(e.target.value)}
+              >
                 {(caps?.encoders ?? []).map((enc) => (
                   <option key={enc.id} value={enc.id}>
                     {enc.label}
                   </option>
                 ))}
               </select>
+              <div>
+                <span className="field-label">{t.speed}</span>
+                <div className="seg-group">
+                  {(
+                    [
+                      ["fast", t.speedFast],
+                      ["balanced", t.speedBalanced],
+                      ["max_compression", t.speedMax],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      type="button"
+                      key={val}
+                      className={`seg-btn ${speedPreset === val ? "active" : ""}`}
+                      onClick={() => setSpeedPreset(val)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
 
-            {/* Speed / Efficiency */}
-            <div>
-              <div className="section-label">{t.speed}</div>
-              <div className="preset-row">
-                {(
-                  [
-                    ["fast", t.speedFast],
-                    ["balanced", t.speedBalanced],
-                    ["max_compression", t.speedMax],
-                  ] as const
-                ).map(([val, label]) => (
-                  <button
-                    key={val}
-                    className={`preset-btn ${speedPreset === val ? "active" : ""}`}
-                    onClick={() => setSpeedPreset(val)}
+            {/* Section 3: Output Parameters */}
+            <div className="insp-section">
+              <div className="insp-title">{t.secOutput}</div>
+              <div className="grid-2">
+                <div>
+                  <label className="field-label" htmlFor="res-select">
+                    {t.resolution}
+                  </label>
+                  <select
+                    id="res-select"
+                    className="mono"
+                    value={resolution}
+                    onChange={(e) => setResolution(e.target.value)}
                   >
-                    {label}
-                  </button>
-                ))}
+                    <option value="orig">{t.orig}</option>
+                    <option value="2160">2160p (4K)</option>
+                    <option value="1440">1440p (2K)</option>
+                    <option value="1080">1080p</option>
+                    <option value="720">720p</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="field-label" htmlFor="fps-select">
+                    {t.fps}
+                  </label>
+                  <select
+                    id="fps-select"
+                    className="mono"
+                    value={fps}
+                    onChange={(e) => setFps(e.target.value)}
+                  >
+                    <option value="orig">{t.orig}</option>
+                    <option value="60">60 FPS</option>
+                    <option value="30">30 FPS</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="field-label" htmlFor="audio-select">
+                    {t.audio}
+                  </label>
+                  <select
+                    id="audio-select"
+                    className="mono"
+                    value={audioMode}
+                    onChange={(e) => setAudioMode(e.target.value)}
+                  >
+                    <option value="opus_128">OPUS 128k</option>
+                    <option value="aac_192">AAC 192k</option>
+                    <option value="aac_128">AAC 128k</option>
+                    <option value="copy">{t.audioCopy}</option>
+                    <option value="none">{t.audioNone}</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="field-label" htmlFor="container-select">
+                    {t.container}
+                  </label>
+                  <select
+                    id="container-select"
+                    className="mono"
+                    value={container}
+                    onChange={(e) => setContainer(e.target.value)}
+                  >
+                    <option value="mp4">MP4</option>
+                    <option value="mkv">MKV</option>
+                    <option value="webm">WEBM</option>
+                  </select>
+                </div>
               </div>
-            </div>
 
-            {/* Compact 2x2 Grid */}
-            <div className="grid-2">
-              <div>
-                <div className="section-label">{t.resolution}</div>
-                <select value={resolution} onChange={(e) => setResolution(e.target.value)}>
-                  <option value="orig">{t.orig}</option>
-                  <option value="2160">4K (2160p)</option>
-                  <option value="1440">2K (1440p)</option>
-                  <option value="1080">Full HD (1080p)</option>
-                  <option value="720">HD (720p)</option>
-                </select>
-              </div>
-              <div>
-                <div className="section-label">{t.fps}</div>
-                <select value={fps} onChange={(e) => setFps(e.target.value)}>
-                  <option value="orig">{t.orig}</option>
-                  <option value="60">60 FPS</option>
-                  <option value="30">30 FPS</option>
-                </select>
-              </div>
-              <div>
-                <div className="section-label">{t.audio}</div>
-                <select value={audioMode} onChange={(e) => setAudioMode(e.target.value)}>
-                  <option value="opus_128">Opus 128k (Best)</option>
-                  <option value="aac_192">AAC 192k</option>
-                  <option value="aac_128">AAC 128k</option>
-                  <option value="copy">{t.audioCopy}</option>
-                  <option value="none">{t.audioNone}</option>
-                </select>
-              </div>
-              <div>
-                <div className="section-label">{t.container}</div>
-                <select value={container} onChange={(e) => setContainer(e.target.value)}>
-                  <option value="mp4">MP4 (Universal)</option>
-                  <option value="mkv">MKV (Pro)</option>
-                  <option value="webm">WebM (Web)</option>
-                </select>
-              </div>
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={keepMetadata}
+                  onChange={(e) => setKeepMetadata(e.target.checked)}
+                />
+                {t.keepMeta}
+              </label>
             </div>
-
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={keepMetadata}
-                onChange={(e) => setKeepMetadata(e.target.checked)}
-              />
-              {t.keepMeta}
-            </label>
           </div>
 
-          <div className="settings-footer">
+          <div className="inspector-footer">
             {totalSavedBytes > 0 && (
-              <div className="saved-summary">
-                <span>{t.savedTotal}:</span>
-                <span>{formatBytes(totalSavedBytes)}</span>
+              <div className="saved-row">
+                <span>{t.savedTotal}</span>
+                <strong className="mono">{formatBytes(totalSavedBytes)}</strong>
               </div>
             )}
             {isRunning ? (
-              <button className="btn-danger" onClick={stopCompression}>
-                <Square size={14} />
+              <button type="button" className="stop-btn" onClick={stopCompression}>
+                <Square size={12} aria-hidden="true" />
                 {t.stopBtn}
               </button>
             ) : (
               <button
-                className="btn-primary"
+                type="button"
+                className="cta-btn"
                 disabled={!caps?.ffmpeg_found || pendingCount === 0}
                 onClick={startCompression}
               >
-                <Zap size={15} />
-                {t.compressBtn} {pendingCount > 0 ? `(${pendingCount})` : ""}
+                {t.compressBtn}
+                {pendingCount > 0 ? ` (${pendingCount})` : ""}
               </button>
             )}
           </div>
         </aside>
       </main>
 
-      <footer className="footer-bar">
-        <span>{t.noLimits}</span>
-        <span>by w3ritt</span>
+      {/* Compact System Status Bar */}
+      <footer className="statusbar">
+        <div className="status-left">
+          <span className="status-item">
+            <span className={`live-dot ${caps?.ffmpeg_found ? "" : "err"}`} />
+            {caps?.ffmpeg_found ? `FFmpeg ${ffmpegShortVer || "OK"}` : "FFmpeg missing"}
+          </span>
+          {activeEncoderInfo && (
+            <span className="status-item">
+              {activeEncoderInfo.hw
+                ? `GPU ${activeEncoderInfo.vendor} ${activeEncoderInfo.codec.toUpperCase()}`
+                : `${t.statusCpu} ${activeEncoderInfo.codec.toUpperCase()}`}
+            </span>
+          )}
+          {caps?.ffmpeg_found && (
+            <span className="status-item">
+              VMAF {caps.has_vmaf ? "ready" : "off"}
+            </span>
+          )}
+        </div>
+        <span>{t.statusRight}</span>
       </footer>
     </div>
   );
