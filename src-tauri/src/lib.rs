@@ -3,8 +3,8 @@ mod ffmpeg;
 
 use engine::{compress_video_impl, kill_active_process, CompressJobRequest, CompressResult, EngineState};
 use ffmpeg::{
-    cleanup_stale_temp_dirs, detect_capabilities_impl, install_ffmpeg_impl, probe_video_impl,
-    SystemCapabilities, VideoInfo,
+    cleanup_stale_temp_dirs, default_compressed_dir, detect_capabilities_impl, install_ffmpeg_impl,
+    probe_video_impl, SystemCapabilities, VideoInfo,
 };
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, State, WindowEvent};
@@ -40,8 +40,8 @@ fn validate_local_video_path(path: &str) -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
-async fn detect_capabilities() -> SystemCapabilities {
-    detect_capabilities_impl().await
+async fn detect_capabilities(app: AppHandle) -> SystemCapabilities {
+    detect_capabilities_impl(&app).await
 }
 
 #[tauri::command]
@@ -108,6 +108,10 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(EngineState::default())
+        .setup(|app| {
+            let _ = default_compressed_dir(app.handle());
+            Ok(())
+        })
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed) {
                 let app = window.app_handle().clone();

@@ -60,18 +60,21 @@ pub struct VideoInfo {
     pub thumbnail_data_url: Option<String>,
 }
 
-pub fn default_compressed_dir() -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Ok(profile) = std::env::var("USERPROFILE") {
-            let videos = PathBuf::from(&profile).join("Videos");
-            if videos.is_dir() {
-                return videos.join("Compressed Videos");
-            }
-            return PathBuf::from(profile).join("Compressed Videos");
-        }
-    }
-    PathBuf::from("Compressed Videos")
+pub fn default_compressed_dir(app: &tauri::AppHandle) -> PathBuf {
+    use tauri::Manager;
+    let base = app
+        .path()
+        .video_dir()
+        .ok()
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .map(|p| PathBuf::from(p).join("Videos"))
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    let dir = base.join("compressions_video");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
 }
 
 pub fn local_ffmpeg_dir() -> Result<PathBuf, String> {
@@ -191,12 +194,12 @@ pub fn cleanup_stale_temp_dirs() {
     }
 }
 
-pub async fn detect_capabilities_impl() -> SystemCapabilities {
+pub async fn detect_capabilities_impl(app: &tauri::AppHandle) -> SystemCapabilities {
     let cpu_threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
 
-    let default_output_dir = default_compressed_dir().to_string_lossy().to_string();
+    let default_output_dir = default_compressed_dir(app).to_string_lossy().to_string();
 
     let Some((ffmpeg, ffprobe)) = resolve_binaries() else {
         return SystemCapabilities {
@@ -665,7 +668,7 @@ pub async fn install_ffmpeg_impl(app: &tauri::AppHandle) -> Result<SystemCapabil
         std::fs::copy(&ff, bin_dir.join("ffmpeg.exe")).map_err(|e| e.to_string())?;
         std::fs::copy(&fp, bin_dir.join("ffprobe.exe")).map_err(|e| e.to_string())?;
         let _ = app.emit("velox-ffmpeg-install", "Готово!");
-        Ok(detect_capabilities_impl().await)
+        Ok(detect_capabilities_impl(app).await)
     } else {
         Err("В архиве не найдены ffmpeg.exe / ffprobe.exe".into())
     }

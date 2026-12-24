@@ -136,7 +136,11 @@ fn strip_win_verbatim(p: &Path) -> String {
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
 }
 
-fn build_output_path(input_canon: &Path, req: &CompressJobRequest) -> Result<PathBuf, String> {
+fn build_output_path(
+    app: &tauri::AppHandle,
+    input_canon: &Path,
+    req: &CompressJobRequest,
+) -> Result<PathBuf, String> {
     let raw_stem = input_canon
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -154,7 +158,7 @@ fn build_output_path(input_canon: &Path, req: &CompressJobRequest) -> Result<Pat
         }
         std::fs::canonicalize(&d).map_err(|e| format!("Папка вывода недоступна: {e}"))?
     } else {
-        let d = default_compressed_dir();
+        let d = default_compressed_dir(app);
         if !d.is_dir() {
             std::fs::create_dir_all(&d).map_err(|e| format!("Папка вывода недоступна: {e}"))?;
         }
@@ -1102,7 +1106,7 @@ pub async fn compress_video_impl(
 
     let input_meta = std::fs::metadata(&input_canon).map_err(|e| e.to_string())?;
     let input_size_bytes = input_meta.len();
-    let output_path = build_output_path(&input_canon, &req)?;
+    let output_path = build_output_path(app, &input_canon, &req)?;
 
     let eff_start = req.trim_start.unwrap_or(0.0).max(0.0);
     let eff_end = req
